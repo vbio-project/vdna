@@ -16,12 +16,18 @@ void print_usage() {
     std::fprintf(stderr,
                  "vdna - Native C++/CUDA Genomic Foundation Model Engine\n\n"
                  "Usage:\n"
-                 "  vdna info  --weights <model.cudw>\n"
-                 "  vdna score --weights <model.cudw> [--seq <DNA> | --prompts-csv <csv> | --fasta <fa>]\n"
-                 "             [--fast | --exact] [--fp8-mode auto|native|surgery|emul]\n"
-                 "             [--prepend-bos] [--reverse-complement] [--expected-loss <f>] [--eps <f>]\n"
-                 "  vdna embed --weights <model.cudw> --seq <DNA> --layer <name> [--layer <name>...]\n"
-                 "             [--out-dir <dir>] [--logits] [--fast | --exact] [--fp8-mode ...]\n");
+                 "  vdna info         --weights <model.cudw>\n"
+                 "  vdna score        --weights <model.cudw> [--seq <DNA> | --prompts-csv <csv> | --fasta <fa>]\n"
+                 "                    [--fast | --exact] [--fp8-mode auto|native|surgery|dequant|emul]\n"
+                 "                    [--prepend-bos] [--reverse-complement] [--expected-loss <f>] [--eps <f>]\n"
+                 "  vdna embed        --weights <model.cudw> --seq <DNA> --layer <name> [--layer <name>...]\n"
+                 "                    [--out-dir <dir>] [--logits] [--fast | --exact] [--fp8-mode ...]\n"
+                 "  vdna generate     --weights <model.cudw> --prompt <DNA> [--n-tokens <N>]\n"
+                 "                    [--temperature <T>] [--top-k <K>] [--top-p <P>] [--seed <S>]\n"
+                 "                    [--dna-only] [--no-graph] [--fast | --exact] [--fp8-mode ...]\n"
+                 "  vdna check-decode --weights <model.cudw> [--seq <DNA> | --prompts-csv <csv>]\n"
+                 "                    [--prefill-len <N>] [--decode-steps <M>] [--no-graph] [--fast | --exact]\n"
+                 "  vdna serve        --weights <model.cudw> [--fast | --exact] [--fp8-mode ...]\n");
 }
 
 std::vector<std::string> read_prompts_csv(const std::string& path) {
@@ -31,7 +37,6 @@ std::vector<std::string> read_prompts_csv(const std::string& path) {
     std::string line;
     bool first = true;
     while (std::getline(f, line)) {
-        // Strip UTF-8 BOM and trailing CR/LF
         if (first && line.size() >= 3 &&
             static_cast<unsigned char>(line[0]) == 0xEF &&
             static_cast<unsigned char>(line[1]) == 0xBB &&
@@ -40,11 +45,10 @@ std::vector<std::string> read_prompts_csv(const std::string& path) {
         }
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (first) {
-            first = false;  // skip header
+            first = false;
             continue;
         }
         if (line.empty()) continue;
-        // Take first CSV column (supports quoted or unquoted)
         std::string col;
         if (line[0] == '"') {
             size_t end = line.find('"', 1);
@@ -109,6 +113,104 @@ void write_f32_bin(const std::string& path, const std::vector<float>& data) {
             static_cast<std::streamsize>(data.size() * sizeof(float)));
 }
 
+int run_serve_loop(vdna::evo2::Evo2Engine& engine) {
+    using namespace vdna::serve;
+    auto st = engine.arena_stats();
+    std::ostringstream extra;
+    extra << "\"sm\":" << engine.device_sm()
+          << ",\"fp8_mode\":" << json_escape(fp8_mode_name(engine.resolved_fp8_mode()))
+          << ",\"weights_mb\":" << fmt_double(engine.weights().total_bytes() / (1024.0 * 1024.0), 2);
+    emit_ready_banner(engine.config().source_config.empty() ? "evo2" : engine.config().source_config,
+                      st.vmm_active, st.physical_mapped_bytes / (1024.0 * 1024.0), extra.str());
+
+    std::string line;
+    bool overflow = false;
+    while (read_json_line(std::cin, line, overflow)) {
+        if (overflow) {
+            emit_error_reply("", "Request line exceeds 64 MiB limit");
+            continue;
+        }
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            auto req = parse_json(line);
+            req_id = req.get_id_string("id");
+            std::string op = req.get_string("op", "");
+            if (op == "quit" || op == "shutdown") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"event\":\"shutdown\"}";
+                emit_json_line(oss.str());
+                return 0;
+            } else if (op == "ping") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"pong\":true}";
+                emit_json_line(oss.str());
+            } else if (op == "stats") {
+                auto a = engine.arena_stats();
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"vmm_active\":" << (a.vmm_active ? "true" : "false")
+                    << ",\"vmm_mapped_mb\":" << fmt_double(a.physical_mapped_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"vmm_peak_mb\":" << fmt_double(a.peak_used_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2) << "}";
+                emit_json_line(oss.str());
+            } else if (op == "trim") {
+                int64_t keep_mb_raw = req.get_int64("keep_mb", 0);
+                if (keep_mb_raw < 0 || keep_mb_raw > (1LL << 30)) {
+                    throw std::runtime_error("keep_mb out of valid range");
+                }
+                size_t reclaimed = engine.trim_arena(static_cast<size_t>(keep_mb_raw) << 20);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2) << "}";
+                emit_json_line(oss.str());
+            } else if (op == "score") {
+                std::string seq = req.get_string("seq");
+                bool bos = req.get_bool("prepend_bos", false);
+                bool rc = req.get_bool("reverse_complement", false);
+                auto r = engine.score_sequence(seq, bos, rc);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"mean_nll\":" << fmt_double(r.mean_nll, 7)
+                    << ",\"mean_logprob\":" << fmt_double(r.mean_logprob, 7)
+                    << ",\"sum_logprob\":" << fmt_double(r.sum_logprob, 6)
+                    << ",\"accuracy\":" << fmt_double(r.accuracy, 6)
+                    << ",\"num_tokens\":" << r.num_tokens
+                    << ",\"elapsed_ms\":" << fmt_double(r.elapsed_ms, 3) << "}";
+                emit_json_line(oss.str());
+            } else if (op == "generate") {
+                std::string prompt = req.get_string("prompt");
+                vdna::evo2::SampleConfig sc;
+                sc.n_tokens = req.get_int("n_tokens", 128);
+                sc.temperature = static_cast<float>(req.get_double("temperature", 1.0));
+                sc.top_k = req.get_int("top_k", 4);
+                sc.top_p = static_cast<float>(req.get_double("top_p", 1.0));
+                sc.seed = static_cast<uint64_t>(req.get_int64("seed", 42));
+                sc.dna_only = req.get_bool("dna_only", false);
+                sc.use_cuda_graph = req.get_bool("use_cuda_graph", true);
+                auto g = engine.generate(prompt, sc);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"sequence\":" << json_escape(g.generated_seq)
+                    << ",\"mean_logprob\":" << fmt_double(g.mean_logprob, 6)
+                    << ",\"prefill_ms\":" << fmt_double(g.prefill_ms, 3)
+                    << ",\"decode_ms\":" << fmt_double(g.decode_ms, 3)
+                    << ",\"decode_tok_per_sec\":" << fmt_double(g.decode_tok_per_sec, 2)
+                    << ",\"graph_used\":" << (g.graph_used ? "true" : "false") << "}";
+                emit_json_line(oss.str());
+            } else {
+                emit_error_reply(req_id, "Unknown op: " + op);
+            }
+        } catch (const std::exception& e) {
+            emit_error_reply(req_id, e.what());
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -120,6 +222,7 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1];
     std::string weights_path;
     std::string seq;
+    std::string prompt;
     std::string prompts_csv;
     std::string fasta_path;
     std::string out_dir;
@@ -130,6 +233,9 @@ int main(int argc, char** argv) {
     bool has_expected = false;
     double expected_loss = 0.0;
     double eps = 1e-3;
+    int prefill_len = 160;
+    int decode_steps = 32;
+    vdna::evo2::SampleConfig sample_cfg;
     vdna::evo2::PrecisionMode precision = vdna::evo2::PrecisionMode::Fast;
     vdna::evo2::Fp8Mode fp8_mode = vdna::evo2::Fp8Mode::Auto;
 
@@ -141,6 +247,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--weights" || a == "-w") weights_path = need("--weights");
         else if (a == "--seq") seq = need("--seq");
+        else if (a == "--prompt") prompt = need("--prompt");
         else if (a == "--prompts-csv") prompts_csv = need("--prompts-csv");
         else if (a == "--fasta") fasta_path = need("--fasta");
         else if (a == "--layer") layers.push_back(need("--layer"));
@@ -151,6 +258,15 @@ int main(int argc, char** argv) {
         else if (a == "--fast") precision = vdna::evo2::PrecisionMode::Fast;
         else if (a == "--exact") precision = vdna::evo2::PrecisionMode::Exact;
         else if (a == "--fp8-mode") fp8_mode = parse_fp8_mode(need("--fp8-mode"));
+        else if (a == "--n-tokens") sample_cfg.n_tokens = std::stoi(need("--n-tokens"));
+        else if (a == "--temperature") sample_cfg.temperature = std::stof(need("--temperature"));
+        else if (a == "--top-k") sample_cfg.top_k = std::stoi(need("--top-k"));
+        else if (a == "--top-p") sample_cfg.top_p = std::stof(need("--top-p"));
+        else if (a == "--seed") sample_cfg.seed = static_cast<uint64_t>(std::stoull(need("--seed")));
+        else if (a == "--dna-only") sample_cfg.dna_only = true;
+        else if (a == "--no-graph") sample_cfg.use_cuda_graph = false;
+        else if (a == "--prefill-len") prefill_len = std::stoi(need("--prefill-len"));
+        else if (a == "--decode-steps") decode_steps = std::stoi(need("--decode-steps"));
         else if (a == "--expected-loss") {
             expected_loss = std::stod(need("--expected-loss"));
             has_expected = true;
@@ -204,6 +320,9 @@ int main(int argc, char** argv) {
             } else {
                 throw std::runtime_error("Provide --seq, --prompts-csv, or --fasta");
             }
+            if (items.empty()) {
+                throw std::runtime_error("No sequences found in input");
+            }
 
             vdna::evo2::Evo2Engine engine;
             engine.load(weights_path, precision, fp8_mode);
@@ -224,16 +343,18 @@ int main(int argc, char** argv) {
                 sum_acc += r.accuracy;
                 total_ms += r.elapsed_ms;
                 total_tok += r.num_tokens;
+                double tps = (r.elapsed_ms > 0.0) ? (r.num_tokens / (r.elapsed_ms * 1e-3)) : 0.0;
                 std::printf("  %s (L=%d): Loss = %.6f, Accuracy = %.2f%%, Time = %.2f ms (%.1f tok/s)\n",
                             kv.first.c_str(), r.num_tokens, r.mean_nll, r.accuracy * 100.0,
-                            r.elapsed_ms, r.num_tokens / (r.elapsed_ms * 1e-3));
+                            r.elapsed_ms, tps);
             }
             double mean_loss = sum_nll / static_cast<double>(items.size());
             double mean_acc = 100.0 * sum_acc / static_cast<double>(items.size());
+            double tot_tps = (total_ms > 0.0) ? (total_tok / (total_ms * 1e-3)) : 0.0;
             std::printf("\nMean Loss     : %.7f\n", mean_loss);
             std::printf("Mean Accuracy : %.3f%%\n", mean_acc);
             std::printf("Total Time    : %.2f ms (%.1f tok/s) | Peak Arena: %.1f MiB\n",
-                        total_ms, total_tok / (total_ms * 1e-3),
+                        total_ms, tot_tps,
                         engine.arena_stats().peak_used_bytes / (1024.0 * 1024.0));
 
             if (has_expected) {
@@ -276,6 +397,64 @@ int main(int argc, char** argv) {
                 write_f32_bin(out_dir + "/logits.f32", res.logits_f32);
             }
             return 0;
+        }
+
+        if (cmd == "generate") {
+            if (weights_path.empty()) throw std::runtime_error("--weights is required");
+            if (prompt.empty() && !seq.empty()) prompt = seq;
+            if (prompt.empty()) throw std::runtime_error("generate requires --prompt <DNA>");
+
+            vdna::evo2::Evo2Engine engine;
+            engine.load(weights_path, precision, fp8_mode);
+            auto g = engine.generate(prompt, sample_cfg);
+            std::printf("vdna generate | %s (sm_%d) | mode=%s fp8=%s | graph=%s\n",
+                        vdna::get_device_name().c_str(), engine.device_sm(),
+                        precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
+                        fp8_mode_name(engine.resolved_fp8_mode()),
+                        g.graph_used ? "on" : "off");
+            std::printf("  prompt_len    : %zu\n", prompt.size());
+            std::printf("  generated_len : %zu\n", g.generated_tokens.size());
+            std::printf("  mean_logprob  : %.6f\n", g.mean_logprob);
+            std::printf("  prefill_ms    : %.2f ms\n", g.prefill_ms);
+            std::printf("  decode_ms     : %.2f ms (%.1f tok/s)\n", g.decode_ms, g.decode_tok_per_sec);
+            std::printf("  generated_seq : %s\n", g.generated_seq.c_str());
+            return 0;
+        }
+
+        if (cmd == "check-decode") {
+            if (weights_path.empty()) throw std::runtime_error("--weights is required");
+            std::string test_seq = seq;
+            if (test_seq.empty() && !prompts_csv.empty()) {
+                auto seqs = read_prompts_csv(prompts_csv);
+                if (!seqs.empty()) test_seq = seqs[0];
+            }
+            if (test_seq.empty()) throw std::runtime_error("check-decode requires --seq or --prompts-csv");
+
+            int total_need = prefill_len + decode_steps;
+            if (static_cast<int>(test_seq.size()) > total_need) {
+                test_seq.resize(total_need);
+            }
+            auto toks = vdna::evo2::Evo2Engine::tokenize(test_seq, false);
+            vdna::evo2::Evo2Engine engine;
+            engine.load(weights_path, precision, fp8_mode);
+            auto rep = engine.verify_prefill_vs_decode(toks, prefill_len, sample_cfg.use_cuda_graph);
+            std::printf("vdna check-decode | %s (sm_%d) | mode=%s fp8=%s | graph=%s\n",
+                        vdna::get_device_name().c_str(), engine.device_sm(),
+                        precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
+                        fp8_mode_name(engine.resolved_fp8_mode()),
+                        sample_cfg.use_cuda_graph ? "on" : "off");
+            std::printf("  prefill_len=%d decode_steps=%d | min_cos=%.6f mean_cos=%.6f max_abs=%.3e argmax=%d/%d -> %s\n",
+                        rep.prefill_len, rep.decode_steps, rep.min_cos, rep.mean_cos,
+                        rep.max_abs_diff, rep.argmax_matches, rep.decode_steps,
+                        rep.passed ? "PASSED" : "FAILED");
+            return rep.passed ? 0 : 1;
+        }
+
+        if (cmd == "serve") {
+            if (weights_path.empty()) throw std::runtime_error("--weights is required");
+            vdna::evo2::Evo2Engine engine;
+            engine.load(weights_path, precision, fp8_mode);
+            return run_serve_loop(engine);
         }
 
         std::fprintf(stderr, "Unknown command: %s\n", cmd.c_str());

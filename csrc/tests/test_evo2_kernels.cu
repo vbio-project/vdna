@@ -1,5 +1,6 @@
 #include "common/cuda_utils.cuh"
 #include "common/gemm_ops.cuh"
+#include "models/evo2/evo2_decode_kernels.cuh"
 #include "models/evo2/evo2_kernels.cuh"
 
 #include <cmath>
@@ -19,11 +20,12 @@ int g_failed = 0;
 void check_close(const char* name,
                  const std::vector<float>& got,
                  const std::vector<double>& ref,
-                 double max_abs_tol,
-                 double max_rel_tol = 1e-4) {
+                 double atol,
+                 double rtol = 1e-4) {
     double max_abs = 0.0;
     double max_rel = 0.0;
     size_t worst_idx = 0;
+    size_t fail_count = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         if (!std::isfinite(got[i])) {
             std::printf("[FAIL] %s: non-finite value at idx %zu (got=%f, ref=%g)\n",
@@ -33,16 +35,17 @@ void check_close(const char* name,
         }
         double a = std::abs(static_cast<double>(got[i]) - ref[i]);
         double r = a / std::max(1e-12, std::abs(ref[i]));
+        if (a > atol + rtol * std::abs(ref[i])) ++fail_count;
         if (a > max_abs) {
             max_abs = a;
             worst_idx = i;
         }
         if (r > max_rel) max_rel = r;
     }
-    bool ok = (max_abs <= max_abs_tol) || (max_rel <= max_rel_tol);
-    std::printf("[%s] %-36s max_abs=%.3e  max_rel=%.3e (worst idx=%zu: got=%.6g ref=%.6g)\n",
-                ok ? "PASS" : "FAIL", name, max_abs, max_rel,
-                worst_idx, got[worst_idx], ref[worst_idx]);
+    bool ok = (fail_count == 0);
+    std::printf("[%s] %-36s max_abs=%.3e  max_rel=%.3e  bad=%zu/%zu (worst: got=%.6g ref=%.6g)\n",
+                ok ? "PASS" : "FAIL", name, max_abs, max_rel, fail_count, got.size(),
+                got[worst_idx], ref[worst_idx]);
     if (!ok) ++g_failed;
 }
 
@@ -65,10 +68,12 @@ void test_rms_norm(cudaStream_t stream) {
     for (auto& v : h_x) v = dist(rng);
     for (auto& v : h_r) v = dist(rng);
     for (auto& v : h_w) v = dist(rng);
-    // Inject extreme 1e16 residual scale on row 5 (Evo 2 stress test!)
+    // Inject extreme 1e19 & 1e25 residual scales (genuinely overflows FP32 sum_sq > 3.4e38!)
     for (int i = 0; i < H; ++i) {
-        h_x[5 * H + i] *= 1e16f;
-        h_r[5 * H + i] *= 1e16f;
+        h_x[5 * H + i] *= 1e19f;
+        h_r[5 * H + i] *= 1e19f;
+        h_x[9 * H + i] *= 1e25f;
+        h_r[9 * H + i] *= 1e25f;
     }
 
     auto h_w_bf16 = to_bf16_vec(h_w);
@@ -105,10 +110,49 @@ void test_rms_norm(cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpyAsync(got_s.data(), d_s, got_s.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    check_close("Evo2RMSNorm (FP32 + 1e16 stress)", got_y, ref_y, 1e-5, 1e-5);
+    check_close("Evo2RMSNorm (FP32 + 1e25 stress)", got_y, ref_y, 1e-5, 1e-5);
     check_close("Evo2RMSNorm fused residual", got_s, ref_s, 1e-5, 1e-6);
 
     cudaFree(d_x); cudaFree(d_r); cudaFree(d_y); cudaFree(d_s); cudaFree(d_w);
+}
+
+// ----------------------------------------------------------------------------
+// Test 1b: Evo2MLP Gate (Layer 0 exact GELU + Layer > 0 Bilinear)
+// ----------------------------------------------------------------------------
+void test_mlp_gate(cudaStream_t stream) {
+    std::mt19937 rng(43);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    const size_t N = 4096;
+    std::vector<float> h_z1(N), h_z2(N);
+    for (auto& v : h_z1) v = dist(rng);
+    for (auto& v : h_z2) v = dist(rng);
+
+    std::vector<double> ref_gelu(N), ref_bilin(N);
+    for (size_t i = 0; i < N; ++i) {
+        double g = 0.5 * h_z1[i] * (1.0 + std::erf(h_z1[i] * 0.70710678118654752440));
+        ref_gelu[i] = g * h_z2[i];
+        ref_bilin[i] = static_cast<double>(h_z1[i]) * h_z2[i];
+    }
+
+    float *d_z1, *d_z2;
+    CUDA_CHECK(cudaMalloc(&d_z1, N * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_z2, N * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_z2, h_z2.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaMemcpy(d_z1, h_z1.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    evo2_mlp_gate_inplace_kernel<float><<<(N + 255) / 256, 256, 0, stream>>>(d_z1, d_z2, N, true);
+    std::vector<float> got_gelu(N);
+    CUDA_CHECK(cudaMemcpyAsync(got_gelu.data(), d_z1, N * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+    CUDA_CHECK(cudaMemcpy(d_z1, h_z1.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    evo2_mlp_gate_inplace_kernel<float><<<(N + 255) / 256, 256, 0, stream>>>(d_z1, d_z2, N, false);
+    std::vector<float> got_bilin(N);
+    CUDA_CHECK(cudaMemcpyAsync(got_bilin.data(), d_z1, N * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    check_close("Evo2MLP Layer-0 Exact GELU Gate", got_gelu, ref_gelu, 1e-5);
+    check_close("Evo2MLP Layer>0 Bilinear Gate", got_bilin, ref_bilin, 1e-5);
+    cudaFree(d_z1); cudaFree(d_z2);
 }
 
 // ----------------------------------------------------------------------------
@@ -613,6 +657,235 @@ void test_vmm_arena() {
     if (!ok) ++g_failed;
 }
 
+// ----------------------------------------------------------------------------
+// Test 9: Phase 2 Fused Hyena Decode (SE/MR/LI) + Prefill State Equivalence
+// ----------------------------------------------------------------------------
+void test_hyena_decode_equivalence(cudaStream_t stream) {
+    std::mt19937 rng(707);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> pdist(-0.2f, -0.01f);
+
+    const int L = 150, L_pre = 135, H = 64, S = 16;
+    std::vector<float> h_z(L * 3 * H), h_sw(3 * H * 3), h_w7(H * 7), h_w128(H * 128);
+    std::vector<float> h_D(H), h_lp(H * S), h_res(H * S);
+    for (auto& v : h_z) v = dist(rng);
+    for (auto& v : h_sw) v = dist(rng);
+    for (auto& v : h_w7) v = dist(rng);
+    for (auto& v : h_w128) v = dist(rng);
+    for (auto& v : h_D) v = dist(rng);
+    for (auto& v : h_lp) v = pdist(rng);
+    for (auto& v : h_res) v = dist(rng) * 0.2f;
+
+    auto d_sw_h = to_bf16_vec(h_sw);
+    auto d_w7_h = to_bf16_vec(h_w7);
+    auto d_w128_h = to_bf16_vec(h_w128);
+    auto d_D_h = to_bf16_vec(h_D);
+
+    // Run full prefill over L for SE, MR, LI, then compare against prefill(L_pre) + decode(L_pre..L-1)
+    float *d_z, *d_x2, *d_u, *d_g_se, *d_g_mr, *d_lp, *d_res;
+    __nv_bfloat16 *d_sw, *d_w7, *d_w128, *d_D;
+    CUDA_CHECK(cudaMalloc(&d_z, h_z.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_x2, L * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_u, L * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_g_se, L * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_g_mr, L * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_lp, h_lp.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_res, h_res.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sw, d_sw_h.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_w7, d_w7_h.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_w128, d_w128_h.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_D, d_D_h.size() * sizeof(__nv_bfloat16)));
+
+    CUDA_CHECK(cudaMemcpy(d_z, h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_lp, h_lp.data(), h_lp.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_res, h_res.data(), h_res.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sw, d_sw_h.data(), d_sw_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w7, d_w7_h.data(), d_w7_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w128, d_w128_h.data(), d_w128_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_D, d_D_h.data(), d_D_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    size_t lh = L * H;
+    hyena_short_fir_gate_kernel<float><<<(lh + 255) / 256, 256, 0, stream>>>(d_z, d_sw, d_x2, d_u, L, H);
+    hyena_fir_k7_epilogue_kernel<float><<<(lh + 255) / 256, 256, 0, stream>>>(d_u, d_x2, d_w7, nullptr, d_g_se, L, H);
+    dim3 b128(32, 8), g128((H + 31) / 32, (L + 31) / 32);
+    hyena_fir_k128_epilogue_kernel<float><<<g128, b128, 0, stream>>>(d_u, d_x2, d_w128, d_D, d_g_mr, L, H);
+
+    std::vector<float> ref_se_f(lh), ref_mr_f(lh), h_u_full(lh), h_x2_full(lh);
+    CUDA_CHECK(cudaMemcpyAsync(ref_se_f.data(), d_g_se, lh * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ref_mr_f.data(), d_g_mr, lh * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_u_full.data(), d_u, lh * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_x2_full.data(), d_x2, lh * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    // Direct FP64 reference for LI steps [L_pre..L-1]
+    int n_dec = L - L_pre;
+    std::vector<double> ref_se(n_dec * H), ref_mr(n_dec * H), ref_li(n_dec * H);
+    for (int t = L_pre; t < L; ++t) {
+        for (int c = 0; c < H; ++c) {
+            ref_se[(t - L_pre) * H + c] = ref_se_f[t * H + c];
+            ref_mr[(t - L_pre) * H + c] = ref_mr_f[t * H + c];
+            double conv = 0.0;
+            for (int tau = 0; tau <= t; ++tau) {
+                double ht = 0.0;
+                for (int s = 0; s < S; ++s) {
+                    ht += static_cast<double>(h_res[c * S + s]) *
+                          std::exp(static_cast<double>(h_lp[c * S + s]) * (t - tau));
+                }
+                conv += static_cast<double>(h_u_full[tau * H + c]) * ht;
+            }
+            double y = conv + static_cast<double>(__bfloat162float(d_D_h[c])) * h_u_full[t * H + c];
+            ref_li[(t - L_pre) * H + c] = y * h_x2_full[t * H + c];
+        }
+    }
+
+    // Save prefill states at L_pre and run fused decode kernels for t = L_pre..L-1
+    float *st_sh_se, *st_sh_mr, *st_sh_li, *st_se, *st_mr, *st_li, *d_out_step;
+    int32_t* d_pos;
+    CUDA_CHECK(cudaMalloc(&st_sh_se, 2 * 3 * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&st_sh_mr, 2 * 3 * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&st_sh_li, 2 * 3 * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&st_se, 6 * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&st_mr, 127 * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&st_li, H * S * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_step, H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int32_t)));
+
+    save_short_state_kernel<float><<<(3 * H + 255) / 256, 256, 0, stream>>>(d_z, st_sh_se, L_pre, 3 * H);
+    save_short_state_kernel<float><<<(3 * H + 255) / 256, 256, 0, stream>>>(d_z, st_sh_mr, L_pre, 3 * H);
+    save_short_state_kernel<float><<<(3 * H + 255) / 256, 256, 0, stream>>>(d_z, st_sh_li, L_pre, 3 * H);
+    save_inner_fir_state_kernel<float, false><<<(6 * H + 255) / 256, 256, 0, stream>>>(d_u, st_se, L_pre, H, 7);
+    save_inner_fir_state_kernel<float, true><<<(127 * H + 255) / 256, 256, 0, stream>>>(d_u, st_mr, L_pre, H, 128);
+    hcl_final_state_kernel<float><<<dim3(H, S), 256, 0, stream>>>(d_u, d_lp, st_li, L_pre, H, S);
+
+    std::vector<float> got_se(n_dec * H), got_mr(n_dec * H), got_li(n_dec * H);
+    for (int t = L_pre; t < L; ++t) {
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &t, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        const float* zt = d_z + static_cast<size_t>(t) * 3 * H;
+        hyena_decode_fused_kernel<float, 0><<<(H + 255) / 256, 256, 0, stream>>>(
+            zt, d_sw, st_sh_se, d_w7, nullptr, nullptr, st_se, nullptr, d_pos, d_out_step, H, S);
+        CUDA_CHECK(cudaMemcpyAsync(got_se.data() + (t - L_pre) * H, d_out_step, H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+        hyena_decode_fused_kernel<float, 1><<<(H + 255) / 256, 256, 0, stream>>>(
+            zt, d_sw, st_sh_mr, d_w128, nullptr, nullptr, st_mr, d_D, d_pos, d_out_step, H, S);
+        CUDA_CHECK(cudaMemcpyAsync(got_mr.data() + (t - L_pre) * H, d_out_step, H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+        hyena_decode_fused_kernel<float, 2><<<(H + 255) / 256, 256, 0, stream>>>(
+            zt, d_sw, st_sh_li, nullptr, d_lp, d_res, st_li, d_D, d_pos, d_out_step, H, S);
+        CUDA_CHECK(cudaMemcpyAsync(got_li.data() + (t - L_pre) * H, d_out_step, H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    check_close("HyenaDecode Fused SE (K=7)", got_se, ref_se, 1e-5);
+    check_close("HyenaDecode Fused MR (K=128 Ring)", got_mr, ref_mr, 1e-4);
+    check_close("HyenaDecode Fused LI (S=16)", got_li, ref_li, 1e-4);
+
+    cudaFree(d_z); cudaFree(d_x2); cudaFree(d_u); cudaFree(d_g_se); cudaFree(d_g_mr);
+    cudaFree(d_lp); cudaFree(d_res); cudaFree(d_sw); cudaFree(d_w7); cudaFree(d_w128); cudaFree(d_D);
+    cudaFree(st_sh_se); cudaFree(st_sh_mr); cudaFree(st_sh_li);
+    cudaFree(st_se); cudaFree(st_mr); cudaFree(st_li); cudaFree(d_out_step); cudaFree(d_pos);
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: Phase 2 Fused Attention Decode (Split-K 8-warp) vs Prefill FlashAttn
+// ----------------------------------------------------------------------------
+void test_attn_decode_equivalence(cudaStream_t stream) {
+    std::mt19937 rng(808);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    const int L = 80, L_pre = 64, nH = 4, dh = 128, H = nH * dh;
+    const double theta = 10000.0, rope_scale = 128.0;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+
+    std::vector<float> h_qkv(L * 3 * H);
+    for (auto& v : h_qkv) v = dist(rng);
+
+    float *d_qkv, *d_Q, *d_K, *d_V, *d_out_ref, *d_kc, *d_vc, *d_out_step;
+    int32_t* d_pos;
+    CUDA_CHECK(cudaMalloc(&d_qkv, h_qkv.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_Q, nH * L * dh * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_K, nH * L * dh * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_V, nH * L * dh * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_ref, L * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_kc, nH * L * dh * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_vc, nH * L * dh * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out_step, H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    // Full prefill reference
+    size_t rn = static_cast<size_t>(L) * (2 * nH) * (dh / 2);
+    split_qkv_neox_rope_kernel<float><<<(rn + 255) / 256, 256, 0, stream>>>(
+        d_qkv, d_Q, d_K, d_V, L, nH, nH, dh, theta, rope_scale);
+    causal_flash_attn_d128_kernel<float><<<dim3((L + 15) / 16, nH), dim3(32, 16), 0, stream>>>(
+        d_Q, d_K, d_V, d_out_ref, L, nH, nH, scale);
+    std::vector<float> ref_all(L * H);
+    CUDA_CHECK(cudaMemcpyAsync(ref_all.data(), d_out_ref, L * H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+    // Prefill L_pre into KV cache, then decode L_pre..L-1
+    size_t rn_pre = static_cast<size_t>(L_pre) * (2 * nH) * (dh / 2);
+    split_qkv_neox_rope_kernel<float><<<(rn_pre + 255) / 256, 256, 0, stream>>>(
+        d_qkv, d_Q, d_K, d_V, L_pre, nH, nH, dh, theta, rope_scale);
+    size_t kv_n = static_cast<size_t>(nH) * L_pre * dh;
+    copy_kv_prefill_to_cache_kernel<float><<<(kv_n + 255) / 256, 256, 0, stream>>>(
+        d_K, d_V, d_kc, d_vc, nH, L_pre, L, dh);
+
+    int n_dec = L - L_pre;
+    std::vector<float> got(n_dec * H);
+    for (int t = L_pre; t < L; ++t) {
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &t, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        attn_decode_d128_kernel<float><<<nH, dim3(32, 8), 0, stream>>>(
+            d_qkv + static_cast<size_t>(t) * 3 * H, d_kc, d_vc, d_pos, d_out_step,
+            nH, nH, L, theta, rope_scale, scale);
+        CUDA_CHECK(cudaMemcpyAsync(got.data() + (t - L_pre) * H, d_out_step, H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<double> ref(n_dec * H);
+    for (int i = 0; i < n_dec * H; ++i) ref[i] = ref_all[L_pre * H + i];
+    check_close("AttnDecode 8-Warp Split-K d128", got, ref, 1e-5);
+
+    cudaFree(d_qkv); cudaFree(d_Q); cudaFree(d_K); cudaFree(d_V); cudaFree(d_out_ref);
+    cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_out_step); cudaFree(d_pos);
+}
+
+// ----------------------------------------------------------------------------
+// Test 11: Fused M=1 FP8-Weight GEMV
+// ----------------------------------------------------------------------------
+void test_gemv_fp8(cudaStream_t stream) {
+    std::mt19937 rng(909);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const int N = 192, K = 512;
+    const float sw = 0.0125f;
+    std::vector<float> h_x(K);
+    std::vector<__nv_fp8_e4m3> h_w(N * K);
+    for (auto& v : h_x) v = dist(rng);
+    for (auto& v : h_w) v = __nv_fp8_e4m3(dist(rng) * 100.0f);
+
+    std::vector<double> ref(N, 0.0);
+    for (int n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) acc += static_cast<double>(static_cast<float>(h_w[n * K + k])) * h_x[k];
+        ref[n] = acc * sw;
+    }
+
+    float *d_x, *d_y, *d_sw;
+    __nv_fp8_e4m3* d_w;
+    CUDA_CHECK(cudaMalloc(&d_x, K * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y, N * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sw, sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_w, N * K * sizeof(__nv_fp8_e4m3)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sw, &sw, sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), N * K * sizeof(__nv_fp8_e4m3), cudaMemcpyHostToDevice));
+
+    gemv_fp8_dequant_kernel<float><<<(N + 7) / 8, 256, 0, stream>>>(d_x, d_w, d_sw, d_y, N, K);
+    std::vector<float> got(N);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_y, N * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    check_close("Fused M=1 FP8-Weight GEMV", got, ref, 1e-4);
+
+    cudaFree(d_x); cudaFree(d_y); cudaFree(d_sw); cudaFree(d_w);
+}
+
 }  // namespace
 
 int main() {
@@ -622,6 +895,7 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream));
 
     test_rms_norm(stream);
+    test_mlp_gate(stream);
     test_short_fir(stream);
     test_inner_fir(stream, 7, false);
     test_inner_fir(stream, 128, true);
@@ -630,6 +904,9 @@ int main() {
     test_fp8_hopper_and_cublaslt(stream);
     test_score_logits(stream);
     test_vmm_arena();
+    test_hyena_decode_equivalence(stream);
+    test_attn_decode_equivalence(stream);
+    test_gemv_fp8(stream);
 
     CUDA_CHECK(cudaStreamDestroy(stream));
     std::printf("\nResult: %s (%d failures)\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);

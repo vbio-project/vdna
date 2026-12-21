@@ -124,14 +124,17 @@ struct ScopedCudaDevice {
 
 class VmmArena {
 public:
-    static constexpr size_t kDefaultVaReserveBytes = 16ULL << 30;  // 16 GiB VA space (0 physical)
-    static constexpr size_t kDefaultChunkStepBytes = 16ULL << 20;  // 16 MiB chunk step
+    static constexpr size_t kDefaultVaReserveBytes = 128ULL << 30;  // 128 GiB VA space (0 physical)
+    static constexpr size_t kDefaultChunkStepBytes = 16ULL << 20;   // 16 MiB chunk step
 
     explicit VmmArena(size_t va_reserve_bytes = 0) : requested_va_bytes_(va_reserve_bytes) {}
     ~VmmArena() { release(); }
 
     VmmArena(const VmmArena&) = delete;
     VmmArena& operator=(const VmmArena&) = delete;
+
+    void set_capturing(bool cap) { capturing_ = cap; }
+    bool is_capturing() const { return capturing_; }
 
     void reserve(size_t bytes) {
         if (bytes == 0) return;
@@ -216,17 +219,18 @@ public:
         }
         size_t need = aligned + bytes;
         if (need > mapped_bytes_) {
+            if (capturing_) {
+                throw std::runtime_error(
+                    "VmmArena::alloc attempted to grow during active CUDA Graph capture (need " +
+                    std::to_string(need) + " > mapped " + std::to_string(mapped_bytes_) + ")");
+            }
             if (!initialized_) {
                 init_device_and_va(need);
             }
             if (vmm_active_ && need <= va_reserved_bytes_) {
-                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(cudaStreamLegacy, &cap_status) == cudaSuccess &&
-                    cap_status != cudaStreamCaptureStatusNone) {
-                    throw std::runtime_error(
-                        "VmmArena::alloc attempted to grow during active CUDA Graph capture");
-                }
                 grow_vmm_to(need);
+            } else if (!vmm_active_ && offset_ == 0) {
+                reserve(need);
             } else {
                 throw std::runtime_error(
                     "DeviceArena overflow: need " + std::to_string(need) +
@@ -342,8 +346,10 @@ public:
         va_reserved_bytes_ = 0;
         mapped_bytes_ = 0;
         offset_ = 0;
+        peak_used_ = 0;
         vmm_active_ = false;
         initialized_ = false;
+        capturing_ = false;
         ++mapping_epoch_;
     }
 
@@ -356,6 +362,9 @@ private:
 
     static size_t align_up(size_t val, size_t gran) {
         if (gran <= 1) return val;
+        if (val > std::numeric_limits<size_t>::max() - (gran - 1)) {
+            throw std::overflow_error("VmmArena::align_up overflow");
+        }
         return ((val + gran - 1) / gran) * gran;
     }
 
@@ -523,6 +532,7 @@ private:
 
     bool initialized_ = false;
     bool vmm_active_ = false;
+    bool capturing_ = false;
     int device_id_ = -1;
     size_t requested_va_bytes_ = 0;
     size_t granularity_ = 0;

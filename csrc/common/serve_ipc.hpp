@@ -74,7 +74,12 @@ struct JsonValue {
         if (!v.is_number() || !std::isfinite(v.num)) {
             throw std::runtime_error("JSON key '" + k + "' must be a finite number");
         }
-        return static_cast<int>(std::llround(v.num));
+        double r = std::round(v.num);
+        if (r < static_cast<double>(std::numeric_limits<int>::min()) ||
+            r > static_cast<double>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error("JSON key '" + k + "' integer out of 32-bit range");
+        }
+        return static_cast<int>(r);
     }
 
     int64_t get_int64(const std::string& k, int64_t def = 0) const {
@@ -83,6 +88,10 @@ struct JsonValue {
         if (v.is_null()) return def;
         if (!v.is_number() || !std::isfinite(v.num)) {
             throw std::runtime_error("JSON key '" + k + "' must be a finite number");
+        }
+        constexpr double kMaxSafe = 9007199254740992.0;  // 2^53
+        if (v.num < -kMaxSafe || v.num > kMaxSafe) {
+            throw std::runtime_error("JSON key '" + k + "' integer out of safe 53-bit range");
         }
         return static_cast<int64_t>(std::llround(v.num));
     }

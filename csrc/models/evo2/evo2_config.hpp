@@ -113,11 +113,29 @@ struct Evo2Config {
             c.rope_scaling_factor = j.at("rope_scaling").get_double("factor", 1.0);
         }
 
+        if (c.hidden_size <= 0 || c.num_hidden_layers <= 0 || c.vocab_size <= 0) {
+            throw std::runtime_error("Evo2Config: hidden_size, num_hidden_layers, and vocab_size must be positive");
+        }
+        if (c.num_attention_heads <= 0 || c.num_key_value_heads <= 0 ||
+            c.hidden_size % c.num_attention_heads != 0 ||
+            c.num_attention_heads % c.num_key_value_heads != 0) {
+            throw std::runtime_error("Evo2Config: invalid attention head configuration");
+        }
+        if (c.rope_scaling_factor <= 0.0) {
+            throw std::runtime_error("Evo2Config: rope_scaling_factor must be > 0");
+        }
+        if (c.short_filter_length != 3 || c.hcs_filter_length != 7 || c.hcm_filter_length != 128) {
+            throw std::runtime_error("Evo2Config: unsupported filter lengths (expected short=3, hcs=7, hcm=128)");
+        }
+
         c.layer_kinds.assign(c.num_hidden_layers, LayerKind::Attn);
         std::vector<bool> assigned(c.num_hidden_layers, false);
         auto assign_list = [&](const char* key, LayerKind kind) {
             if (!j.has(key) || !j.at(key).is_array()) return;
             for (const auto& item : j.at(key).arr) {
+                if (!item.is_number()) {
+                    throw std::runtime_error(std::string("Non-numeric layer index in ") + key);
+                }
                 int idx = static_cast<int>(item.num);
                 if (idx < 0 || idx >= c.num_hidden_layers) {
                     throw std::runtime_error(std::string("Out-of-range layer index in ") + key);
@@ -138,16 +156,19 @@ struct Evo2Config {
 
         if (j.has("hyena_token_table_layers") && j.at("hyena_token_table_layers").is_array()) {
             for (const auto& item : j.at("hyena_token_table_layers").arr) {
+                if (!item.is_number()) throw std::runtime_error("Non-numeric entry in hyena_token_table_layers");
                 c.token_table_layers.push_back(static_cast<int>(item.num));
             }
         }
         if (j.has("hyena_fp8_emulated_layers") && j.at("hyena_fp8_emulated_layers").is_array()) {
             for (const auto& item : j.at("hyena_fp8_emulated_layers").arr) {
+                if (!item.is_number()) throw std::runtime_error("Non-numeric entry in hyena_fp8_emulated_layers");
                 c.fp8_emulated_layers.push_back(static_cast<int>(item.num));
             }
         }
         if (j.has("hyena_fp8_emulated_channels") && j.at("hyena_fp8_emulated_channels").is_object()) {
             for (const auto& kv : j.at("hyena_fp8_emulated_channels").obj) {
+                if (!kv.second.is_number()) throw std::runtime_error("Non-numeric entry in hyena_fp8_emulated_channels");
                 c.fp8_emulated_channels[std::stoi(kv.first)] = static_cast<int>(kv.second.num);
             }
         }

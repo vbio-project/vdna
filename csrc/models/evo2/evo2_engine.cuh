@@ -16,7 +16,7 @@ namespace vdna {
 namespace evo2 {
 
 enum class PrecisionMode {
-    Fast,   // BF16 activations + native FP8 (or surgery on sm_80)
+    Fast,   // BF16 activations + native FP8 (or surgery/dequant on sm_80)
     Exact,  // Strict IEEE FP32 activations + Hopper FP8 emulator / surgery
 };
 
@@ -54,6 +54,88 @@ struct ForwardResult {
     std::unordered_map<std::string, LayerCapture> layers;
 };
 
+struct SampleConfig {
+    int n_tokens = 128;
+    float temperature = 1.0f;  // 0.0 -> greedy
+    int top_k = 4;             // 1 -> greedy; <= 0 -> full vocab
+    float top_p = 1.0f;        // <= 0 or >= 1 -> disabled
+    uint64_t seed = 42;
+    bool dna_only = false;     // restrict sampling to A/C/G/T
+    bool use_cuda_graph = true;
+};
+
+struct GenerateResult {
+    std::string generated_seq;
+    std::vector<int32_t> generated_tokens;
+    double mean_logprob = 0.0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double decode_tok_per_sec = 0.0;
+    bool graph_used = false;
+};
+
+struct DecodeParityReport {
+    int prefill_len = 0;
+    int decode_steps = 0;
+    double max_abs_diff = 0.0;
+    double mean_cos = 0.0;
+    double min_cos = 1.0;
+    int argmax_matches = 0;
+    bool passed = false;
+};
+
+// Persistent stateful KV + Hyena cache + CUDA Graph buffers for autoregressive decode.
+struct Evo2DecodeState {
+    int max_seq_len = 0;
+    int cur_pos = 0;
+    bool is_bf16 = true;
+
+    // Attention KV caches: one pair per layer (nullptr for Hyena layers)
+    std::vector<void*> k_cache;  // [nKV, max_seq_len, dh] (BF16 or FP32)
+    std::vector<void*> v_cache;  // [nKV, max_seq_len, dh]
+
+    // Hyena states: one per layer (nullptr for Attn layers)
+    std::vector<void*> short_state;   // [2, 3H] (BF16 or FP32)
+    std::vector<float*> inner_state;  // SE:[6, H], MR:[127, H], LI:[H, 16] (all FP32)
+
+    // Fixed-address single-token step buffers (for 100% CUDA Graph capture!)
+    int32_t* d_token = nullptr;
+    int32_t* d_pos = nullptr;
+    float* d_logits = nullptr;
+    void* d_x = nullptr;
+    void* d_pre = nullptr;
+    void* d_m = nullptr;
+    void* d_post = nullptr;
+    void* d_z = nullptr;
+    void* d_g = nullptr;
+    void* d_qkv = nullptr;
+    void* d_attn_ctx = nullptr;
+    void* d_z1 = nullptr;
+    void* d_z2 = nullptr;
+
+    // Captured decode graph (valid while pointers, max_seq_len, and VMM epoch unchanged)
+    cudaGraphExec_t decode_graph_exec = nullptr;
+    uint64_t graph_scratch_epoch = 0;
+    size_t graph_scratch_bytes = 0;
+
+    Evo2DecodeState() = default;
+    ~Evo2DecodeState() { release(); }
+    Evo2DecodeState(const Evo2DecodeState&) = delete;
+    Evo2DecodeState& operator=(const Evo2DecodeState&) = delete;
+
+    void invalidate_graph() {
+        if (decode_graph_exec) {
+            cudaGraphExecDestroy(decode_graph_exec);
+            decode_graph_exec = nullptr;
+        }
+        graph_scratch_epoch = 0;
+        graph_scratch_bytes = 0;
+    }
+
+    void allocate(const Evo2Config& cfg, int max_len, bool bf16);
+    void release();
+};
+
 class Evo2Engine {
 public:
     Evo2Engine() = default;
@@ -74,9 +156,15 @@ public:
     Fp8Mode resolved_fp8_mode() const { return resolved_fp8_; }
     int device_sm() const { return gemm_.sm(); }
     VmmStats arena_stats() const { return scratch_.stats(); }
+    size_t trim_arena(size_t keep_bytes = 0) {
+        // Invalidate any captured decode graph that may reference trimmed VMM scratch pages
+        cached_decode_state_.invalidate_graph();
+        return scratch_.trim_physical(keep_bytes);
+    }
 
     // Byte-level CharLevelTokenizer(512)
     static std::vector<int32_t> tokenize(const std::string& seq, bool prepend_bos = false);
+    static std::string detokenize(const std::vector<int32_t>& tokens);
     static std::string reverse_complement(const std::string& seq);
 
     // Phase 1 Prefill APIs
@@ -89,6 +177,27 @@ public:
     ForwardResult forward(const std::vector<int32_t>& tokens,
                           const std::vector<std::string>& capture_layers,
                           bool return_logits = true);
+
+    // Phase 2 Stateful Decode APIs
+    // Prefills prompt into `state` and writes last-token logits [V] into `out_last_logits`.
+    void prefill_to_state(const std::vector<int32_t>& prompt_tokens,
+                          Evo2DecodeState& state,
+                          std::vector<float>& out_last_logits);
+
+    // Runs 1 autoregressive decode step for `token_id` at `state.cur_pos`, advances `cur_pos`,
+    // and writes next-token logits [V] into `out_logits`. Uses CUDA Graph when enabled.
+    void decode_step(int32_t token_id,
+                     Evo2DecodeState& state,
+                     std::vector<float>& out_logits,
+                     bool use_cuda_graph = true);
+
+    GenerateResult generate(const std::string& prompt, const SampleConfig& sc);
+
+    // Exact consistency self-test: compares single-pass prefill logits on `tokens`
+    // against prefill(tokens[0..split-1]) + step-by-step decode(tokens[split..L-1]).
+    DecodeParityReport verify_prefill_vs_decode(const std::vector<int32_t>& tokens,
+                                                int prefill_len,
+                                                bool use_cuda_graph = true);
 
 private:
     struct LayerPtrs {
@@ -152,7 +261,12 @@ private:
                           const std::vector<std::string>& capture_layers,
                           bool return_logits,
                           float* d_logits_out,
-                          std::unordered_map<std::string, LayerCapture>& captures);
+                          std::unordered_map<std::string, LayerCapture>& captures,
+                          Evo2DecodeState* save_state = nullptr,
+                          bool last_token_logits_only = false);
+
+    template <typename ActT>
+    void run_decode_step_kernels(Evo2DecodeState& state);
 
     Evo2Config cfg_;
     WeightSlab weights_;
@@ -171,8 +285,10 @@ private:
     // Cached cuFFT plans for Hyena-LI
     cufftHandle fft_r2c_ = 0;
     cufftHandle fft_c2r_ = 0;
+    bool fft_valid_ = false;
     int fft_batch_ = 0;
     int fft_n_ = 0;
+    Evo2DecodeState cached_decode_state_;
     bool loaded_ = false;
 };
 

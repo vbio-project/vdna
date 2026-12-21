@@ -149,6 +149,7 @@ public:
         bool pinned = (cudaMallocHost(&h_stage, buf_sz) == cudaSuccess);
         std::vector<uint8_t> fallback_buf;
         if (!pinned) {
+            cudaGetLastError();  // clear sticky error from failed pinned alloc
             fallback_buf.resize(buf_sz);
             h_stage = fallback_buf.data();
         }

@@ -79,8 +79,8 @@ __global__ inline void quantize_bf16_to_fp8_padded_kernel(
         dst[idx] = __nv_fp8_e4m3(0.0f);
         return;
     }
-    float inv_scale = 1.0f / d_input_scale[0];
-    float v = __bfloat162float(src[idx]) * inv_scale;
+    float scale = d_input_scale[0];
+    float v = (scale > 0.0f) ? (__bfloat162float(src[idx]) / scale) : 0.0f;
     v = fminf(fmaxf(v, -448.0f), 448.0f);
     dst[idx] = __nv_fp8_e4m3(v);
 }
@@ -98,8 +98,8 @@ __global__ inline void quantize_f32_to_fp8_padded_kernel(
         dst[idx] = __nv_fp8_e4m3(0.0f);
         return;
     }
-    float inv_scale = 1.0f / d_input_scale[0];
-    float v = src[idx] * inv_scale;
+    float scale = d_input_scale[0];
+    float v = (scale > 0.0f) ? (src[idx] / scale) : 0.0f;
     v = fminf(fmaxf(v, -448.0f), 448.0f);
     dst[idx] = __nv_fp8_e4m3(v);
 }
@@ -123,6 +123,70 @@ __global__ inline void dequant_fp8_to_f32_kernel(
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < n) {
         dst[idx] = static_cast<float>(src[idx]) * d_weight_scale[0];
+    }
+}
+
+// Fused M=1 FP8-weight GEMV (1 byte/weight HBM traffic, zero scratch dequant buffer):
+//   y[n] = (sum_k float(W_fp8[n, k]) * float(x[k])) * weight_scale[0]
+// One warp (32 threads) per output row n; alignment-checked 4B/16B vectorized loads.
+template <typename ActT>
+__global__ void gemv_fp8_dequant_kernel(
+    const ActT* __restrict__ x,               // [K]
+    const __nv_fp8_e4m3* __restrict__ W_fp8,  // [N, K]
+    const float* __restrict__ d_weight_scale, // [1]
+    ActT* __restrict__ y,                     // [N]
+    int N, int K) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= N) return;
+
+    const __nv_fp8_e4m3* wrow = W_fp8 + static_cast<size_t>(warp_id) * K;
+    bool aligned4 = ((reinterpret_cast<uintptr_t>(wrow) & 3u) == 0);
+    float acc = 0.0f;
+
+    auto read_x = [&](int kk) -> float {
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            return __bfloat162float(x[kk]);
+        } else {
+            return x[kk];
+        }
+    };
+
+    if (aligned4) {
+        for (int k = lane * 4; k < K; k += 128) {
+            if (k + 3 < K) {
+                uint32_t packed = *reinterpret_cast<const uint32_t*>(wrow + k);
+                __nv_fp8_e4m3 w0, w1, w2, w3;
+                w0.__x = static_cast<uint8_t>(packed & 0xFFu);
+                w1.__x = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+                w2.__x = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+                w3.__x = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+                acc += static_cast<float>(w0) * read_x(k) +
+                       static_cast<float>(w1) * read_x(k + 1) +
+                       static_cast<float>(w2) * read_x(k + 2) +
+                       static_cast<float>(w3) * read_x(k + 3);
+            } else {
+                for (int kk = k; kk < K; ++kk) {
+                    acc += static_cast<float>(wrow[kk]) * read_x(kk);
+                }
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            acc += static_cast<float>(wrow[k]) * read_x(k);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    }
+    if (lane == 0) {
+        float val = acc * d_weight_scale[0];
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            y[warp_id] = __float2bfloat16_rn(val);
+        } else {
+            y[warp_id] = val;
+        }
     }
 }
 
@@ -175,8 +239,9 @@ __global__ void hopper_fast_accum_fp8_gemm_kernel(
 
     int tx = threadIdx.x;  // 0..15 -> col within tile
     int ty = threadIdx.y;  // 0..15 -> row within tile
-    int row = blockIdx.y * BM + ty;
-    int col = blockIdx.x * BN + tx;
+    // Put M on blockIdx.x (limit 2^31-1) so 1M-token sequences never exceed grid.y=65535!
+    int row = blockIdx.x * BM + ty;
+    int col = blockIdx.y * BN + tx;
 
     float acc = 0.0f;
 
@@ -189,7 +254,7 @@ __global__ void hopper_fast_accum_fp8_gemm_kernel(
             sX[ty][kk] = xv;
             sEx[ty][kk] = fp8_exp_floor(xv);
 
-            int w_col = blockIdx.x * BN + ty;
+            int w_col = blockIdx.y * BN + ty;
             float wv = (w_col < N && g_k < K) ? static_cast<float>(W_q[static_cast<size_t>(w_col) * K + g_k]) : 0.0f;
             sW[ty][kk] = wv;
             sEw[ty][kk] = fp8_exp_floor(wv);
@@ -389,44 +454,49 @@ public:
             Y_dst = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(M_pad) * N);
         }
 
-        cublasLtMatmulDesc_t op_desc = nullptr;
-        cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
-        CUBLAS_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        struct LtGuard {
+            cublasLtMatmulDesc_t op = nullptr;
+            cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+            cublasLtMatmulPreference_t pref = nullptr;
+            ~LtGuard() noexcept {
+                if (pref) cublasLtMatmulPreferenceDestroy(pref);
+                if (c) cublasLtMatrixLayoutDestroy(c);
+                if (b) cublasLtMatrixLayoutDestroy(b);
+                if (a) cublasLtMatrixLayoutDestroy(a);
+                if (op) cublasLtMatmulDescDestroy(op);
+            }
+        } lg;
+
+        CUBLAS_CHECK(cublasLtMatmulDescCreate(&lg.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t trans_a = CUBLAS_OP_T;
         cublasOperation_t trans_b = CUBLAS_OP_N;
         int8_t fast_accum = 1;
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-            op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
+            lg.op, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-            op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
+            lg.op, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-            op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)));
+            lg.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)));
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-            op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_weight_scale, sizeof(d_weight_scale)));
+            lg.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_weight_scale, sizeof(d_weight_scale)));
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-            op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_input_scale, sizeof(d_input_scale)));
+            lg.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_input_scale, sizeof(d_input_scale)));
 
         // Column-major view: A = W_fp8[K, N] (T -> [N, K]), B = X_q[K, M_pad], C = Y[N, M_pad]
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8F_E4M3, K, N, K));
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, K, M_pad, K));
-        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M_pad, N));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lg.a, CUDA_R_8F_E4M3, K, N, K));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lg.b, CUDA_R_8F_E4M3, K, M_pad, K));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&lg.c, CUDA_R_16BF, N, M_pad, N));
 
-        cublasLtMatmulPreference_t pref = nullptr;
-        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&lg.pref));
         CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
-            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            lg.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &kLtWorkspaceBytes, sizeof(kLtWorkspaceBytes)));
 
         cublasLtMatmulHeuristicResult_t heuristic{};
         int returned = 0;
         CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-            lt_, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heuristic, &returned));
+            lt_, lg.op, lg.a, lg.b, lg.c, lg.c, lg.pref, 1, &heuristic, &returned));
         if (returned == 0) {
-            cublasLtMatmulPreferenceDestroy(pref);
-            cublasLtMatrixLayoutDestroy(c_desc);
-            cublasLtMatrixLayoutDestroy(b_desc);
-            cublasLtMatrixLayoutDestroy(a_desc);
-            cublasLtMatmulDescDestroy(op_desc);
             throw std::runtime_error("cuBLASLt found no FP8 E4M3 heuristic for shape (" +
                                      std::to_string(M_pad) + "," + std::to_string(N) + "," +
                                      std::to_string(K) + ")");
@@ -434,12 +504,12 @@ public:
 
         float alpha = 1.0f, beta = 0.0f;
         CUBLAS_CHECK(cublasLtMatmul(
-            lt_, op_desc, &alpha,
-            W_fp8, a_desc,
-            X_q, b_desc,
+            lt_, lg.op, &alpha,
+            W_fp8, lg.a,
+            X_q, lg.b,
             &beta,
-            Y_dst, c_desc,
-            Y_dst, c_desc,
+            Y_dst, lg.c,
+            Y_dst, lg.c,
             &heuristic.algo, d_lt_workspace_, kLtWorkspaceBytes, stream_));
 
         if (M_pad != M) {
@@ -447,12 +517,6 @@ public:
                 Y, Y_dst, static_cast<size_t>(M) * N * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, stream_));
         }
-
-        cublasLtMatmulPreferenceDestroy(pref);
-        cublasLtMatrixLayoutDestroy(c_desc);
-        cublasLtMatrixLayoutDestroy(b_desc);
-        cublasLtMatrixLayoutDestroy(a_desc);
-        cublasLtMatmulDescDestroy(op_desc);
     }
 
     // Software-emulated Hopper fast-accum FP8 GEMM (runs on ANY GPU including sm_80 A100)
@@ -470,7 +534,7 @@ public:
         quantize_bf16_to_fp8_padded_kernel<<<(xq_n + 255) / 256, 256, 0, stream_>>>(
             X, X_q, d_input_scale, M, M, K);
         dim3 block(16, 16);
-        dim3 grid((N + 15) / 16, (M + 15) / 16);
+        dim3 grid((M + 15) / 16, (N + 15) / 16);
         hopper_fast_accum_fp8_gemm_kernel<__nv_bfloat16><<<grid, block, 0, stream_>>>(
             X_q, W_fp8, d_input_scale, d_weight_scale, Y, M, N, K);
     }
@@ -489,12 +553,13 @@ public:
         quantize_f32_to_fp8_padded_kernel<<<(xq_n + 255) / 256, 256, 0, stream_>>>(
             X, X_q, d_input_scale, M, M, K);
         dim3 block(16, 16);
-        dim3 grid((N + 15) / 16, (M + 15) / 16);
+        dim3 grid((M + 15) / 16, (N + 15) / 16);
         hopper_fast_accum_fp8_gemm_kernel<float><<<grid, block, 0, stream_>>>(
             X_q, W_fp8, d_input_scale, d_weight_scale, Y, M, N, K);
     }
 
     // Dequantize E4M3 weight to BF16/FP32 and run standard GEMM (for sm_80 surgery layers > 0)
+    // Uses zero-scratch fused FP8 GEMV for M=1 decode (6x less HBM traffic, CUDA-Graph safe!).
     void linear_fp8_dequant_bf16(const __nv_bfloat16* X,
                                  const __nv_fp8_e4m3* W_fp8,
                                  const float* d_weight_scale,
@@ -502,6 +567,14 @@ public:
                                  int M, int N, int K,
                                  DeviceArena& scratch) const {
         if (M <= 0 || N <= 0 || K <= 0) return;
+        if (M == 1) {
+            int warps_per_block = 8;
+            int threads = warps_per_block * 32;
+            int blocks = (N + warps_per_block - 1) / warps_per_block;
+            gemv_fp8_dequant_kernel<__nv_bfloat16><<<blocks, threads, 0, stream_>>>(
+                X, W_fp8, d_weight_scale, Y, N, K);
+            return;
+        }
         ArenaScope sc(scratch);
         size_t wn = static_cast<size_t>(N) * K;
         __nv_bfloat16* W_bf16 = scratch.alloc<__nv_bfloat16>(wn);
@@ -517,6 +590,14 @@ public:
                                 int M, int N, int K,
                                 DeviceArena& scratch) const {
         if (M <= 0 || N <= 0 || K <= 0) return;
+        if (M == 1) {
+            int warps_per_block = 8;
+            int threads = warps_per_block * 32;
+            int blocks = (N + warps_per_block - 1) / warps_per_block;
+            gemv_fp8_dequant_kernel<float><<<blocks, threads, 0, stream_>>>(
+                X, W_fp8, d_weight_scale, Y, N, K);
+            return;
+        }
         ArenaScope sc(scratch);
         size_t wn = static_cast<size_t>(N) * K;
         float* W_f32 = scratch.alloc<float>(wn);

@@ -115,7 +115,7 @@ __global__ void evo2_rms_norm_kernel(
     double inv_denom = smem[0];
 
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float v = sr ? to_f32(sr[i]) : to_f32(xr[i]);
+        float v = (rr && sr) ? to_f32(sr[i]) : to_f32(xr[i]);
         float w = __bfloat162float(weight[i]);
         float res = static_cast<float>(static_cast<double>(v) * inv_denom) * w;
         yr[i] = from_f32<ActT>(res);
@@ -143,20 +143,20 @@ __device__ __forceinline__ float gelu_exact_f32(float x) {
     return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
 }
 
+// In-place gated MLP activation (zero __restrict__ aliasing UB): z1_inout *= z2 (after optional GELU)
 template <typename ActT>
-__global__ void evo2_mlp_gate_kernel(
-    const ActT* __restrict__ z1,
+__global__ void evo2_mlp_gate_inplace_kernel(
+    ActT* __restrict__ z1_inout,
     const ActT* __restrict__ z2,
-    ActT* __restrict__ out,
     size_t n, bool use_gelu) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
-    float a = to_f32(z1[idx]);
+    float a = to_f32(z1_inout[idx]);
     if (use_gelu) {
         a = to_f32(from_f32<ActT>(gelu_exact_f32(a)));
     }
     float b = to_f32(z2[idx]);
-    out[idx] = from_f32<ActT>(a * b);
+    z1_inout[idx] = from_f32<ActT>(a * b);
 }
 
 template <typename ActT>
@@ -398,14 +398,15 @@ __global__ void hcl_epilogue_transpose_kernel(
 
 // ============================================================================
 // 7. Attention: Split QKV + Linear-Interpolated NeoX RoPE -> Head-Major Q, K, V
+//    Stores Q, K, V in ActT (BF16 in --fast -> 2x less VRAM & BW at long context!)
 // ============================================================================
 
 template <typename ActT>
 __global__ void split_qkv_neox_rope_kernel(
     const ActT* __restrict__ qkv,  // [L, (nH + 2*nKV) * dh]
-    float* __restrict__ Q,         // [nH, L, dh]
-    float* __restrict__ K,         // [nKV, L, dh]
-    float* __restrict__ V,         // [nKV, L, dh]
+    ActT* __restrict__ Q,          // [nH, L, dh]
+    ActT* __restrict__ K,          // [nKV, L, dh]
+    ActT* __restrict__ V,          // [nKV, L, dh]
     int L, int nH, int nKV, int dh,
     double rope_theta, double rope_scale) {
     int half = dh >> 1;
@@ -431,37 +432,36 @@ __global__ void split_qkv_neox_rope_kernel(
         int off = h * dh;
         float x0 = to_f32(row[off + j]);
         float x1 = to_f32(row[off + j + half]);
-        float* q_dst = Q + (static_cast<size_t>(h) * L + t) * dh;
-        q_dst[j]        = to_f32(from_f32<ActT>(x0 * c - x1 * s));
-        q_dst[j + half] = to_f32(from_f32<ActT>(x0 * s + x1 * c));
+        ActT* q_dst = Q + (static_cast<size_t>(h) * L + t) * dh;
+        q_dst[j]        = from_f32<ActT>(x0 * c - x1 * s);
+        q_dst[j + half] = from_f32<ActT>(x0 * s + x1 * c);
     } else {
         int h = head_global - nH;
         int k_off = nH * dh + h * dh;
         float x0 = to_f32(row[k_off + j]);
         float x1 = to_f32(row[k_off + j + half]);
-        float* k_dst = K + (static_cast<size_t>(h) * L + t) * dh;
-        k_dst[j]        = to_f32(from_f32<ActT>(x0 * c - x1 * s));
-        k_dst[j + half] = to_f32(from_f32<ActT>(x0 * s + x1 * c));
+        ActT* k_dst = K + (static_cast<size_t>(h) * L + t) * dh;
+        k_dst[j]        = from_f32<ActT>(x0 * c - x1 * s);
+        k_dst[j + half] = from_f32<ActT>(x0 * s + x1 * c);
 
         int v_off = (nH + nKV) * dh + h * dh;
-        float* v_dst = V + (static_cast<size_t>(h) * L + t) * dh;
-        v_dst[j]        = to_f32(row[v_off + j]);
-        v_dst[j + half] = to_f32(row[v_off + j + half]);
+        ActT* v_dst = V + (static_cast<size_t>(h) * L + t) * dh;
+        v_dst[j]        = row[v_off + j];
+        v_dst[j + half] = row[v_off + j + half];
     }
 }
 
 // ============================================================================
 // 8. Causal FlashAttention (Online FP32 Softmax, O(L) memory, dh = 128)
-//    Grid: (ceil(L / 16), nH), Block: (32, 16) = 512 threads (1 warp per Q row)
-//    Writes directly to token-major out[L, nH * 128] (no transpose!)
+//    Reads ActT Q, K, V (BF16 in --fast -> 2x less VRAM & HBM BW)
 // ============================================================================
 
 template <typename ActT>
 __global__ void causal_flash_attn_d128_kernel(
-    const float* __restrict__ Q, // [nH, L, 128]
-    const float* __restrict__ K, // [nKV, L, 128]
-    const float* __restrict__ V, // [nKV, L, 128]
-    ActT* __restrict__ out,      // [L, nH * 128]
+    const ActT* __restrict__ Q, // [nH, L, 128]
+    const ActT* __restrict__ K, // [nKV, L, 128]
+    const ActT* __restrict__ V, // [nKV, L, 128]
+    ActT* __restrict__ out,     // [L, nH * 128]
     int L, int nH, int nKV, float scale) {
     constexpr int BR = 16;
     constexpr int BC = 16;
@@ -477,17 +477,17 @@ __global__ void causal_flash_attn_d128_kernel(
     int h = blockIdx.y;
     int kv_h = (nKV == nH) ? h : (h / (nH / nKV));
 
-    const float* q_head = Q + static_cast<size_t>(h) * L * DH;
-    const float* k_head = K + static_cast<size_t>(kv_h) * L * DH;
-    const float* v_head = V + static_cast<size_t>(kv_h) * L * DH;
+    const ActT* q_head = Q + static_cast<size_t>(h) * L * DH;
+    const ActT* k_head = K + static_cast<size_t>(kv_h) * L * DH;
+    const ActT* v_head = V + static_cast<size_t>(kv_h) * L * DH;
 
     float q0r = 0.0f, q1r = 0.0f, q2r = 0.0f, q3r = 0.0f;
     if (qi < L) {
-        const float* qr = q_head + static_cast<size_t>(qi) * DH;
-        q0r = qr[tx];
-        q1r = qr[tx + 32];
-        q2r = qr[tx + 64];
-        q3r = qr[tx + 96];
+        const ActT* qr = q_head + static_cast<size_t>(qi) * DH;
+        q0r = to_f32(qr[tx]);
+        q1r = to_f32(qr[tx + 32]);
+        q2r = to_f32(qr[tx + 64]);
+        q3r = to_f32(qr[tx + 96]);
     }
 
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
@@ -498,16 +498,16 @@ __global__ void causal_flash_attn_d128_kernel(
     for (int kv0 = 0; kv0 < max_kv; kv0 += BC) {
         int kj_load = kv0 + ty;
         if (kj_load < L) {
-            const float* kr = k_head + static_cast<size_t>(kj_load) * DH;
-            const float* vr = v_head + static_cast<size_t>(kj_load) * DH;
-            sK[ty][tx]      = kr[tx];
-            sK[ty][tx + 32] = kr[tx + 32];
-            sK[ty][tx + 64] = kr[tx + 64];
-            sK[ty][tx + 96] = kr[tx + 96];
-            sV[ty][tx]      = vr[tx];
-            sV[ty][tx + 32] = vr[tx + 32];
-            sV[ty][tx + 64] = vr[tx + 64];
-            sV[ty][tx + 96] = vr[tx + 96];
+            const ActT* kr = k_head + static_cast<size_t>(kj_load) * DH;
+            const ActT* vr = v_head + static_cast<size_t>(kj_load) * DH;
+            sK[ty][tx]      = to_f32(kr[tx]);
+            sK[ty][tx + 32] = to_f32(kr[tx + 32]);
+            sK[ty][tx + 64] = to_f32(kr[tx + 64]);
+            sK[ty][tx + 96] = to_f32(kr[tx + 96]);
+            sV[ty][tx]      = to_f32(vr[tx]);
+            sV[ty][tx + 32] = to_f32(vr[tx + 32]);
+            sV[ty][tx + 64] = to_f32(vr[tx + 64]);
+            sV[ty][tx + 96] = to_f32(vr[tx + 96]);
         } else {
             sK[ty][tx] = sK[ty][tx + 32] = sK[ty][tx + 64] = sK[ty][tx + 96] = 0.0f;
             sV[ty][tx] = sV[ty][tx + 32] = sV[ty][tx + 64] = sV[ty][tx + 96] = 0.0f;
@@ -632,9 +632,14 @@ __global__ inline void score_next_token_f32_kernel(
             tot += __shfl_down_sync(0xffffffff, tot, off);
         }
         if (lane == 0) {
-            float lse = max_val + logf(tot);
-            out_logprobs[t] = row[target] - lse;
-            out_correct[t] = (argmax_val == target) ? 1 : 0;
+            if (target >= 0 && target < V) {
+                float lse = max_val + logf(tot);
+                out_logprobs[t] = row[target] - lse;
+                out_correct[t] = (argmax_val == target) ? 1 : 0;
+            } else {
+                out_logprobs[t] = -INFINITY;
+                out_correct[t] = 0;
+            }
         }
     }
 }

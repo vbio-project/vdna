@@ -21,9 +21,9 @@ namespace vdna {
     do {                                                                       \
         cudaError_t err__ = (call);                                            \
         if (err__ != cudaSuccess) {                                            \
-            fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__,   \
-                    cudaGetErrorString(err__));                                \
-            std::exit(EXIT_FAILURE);                                           \
+            throw std::runtime_error(std::string("CUDA error at ") +           \
+                                     __FILE__ + ":" + std::to_string(__LINE__) + \
+                                     ": " + cudaGetErrorString(err__));        \
         }                                                                      \
     } while (0)
 
@@ -31,9 +31,9 @@ namespace vdna {
     do {                                                                       \
         cublasStatus_t st__ = (call);                                          \
         if (st__ != CUBLAS_STATUS_SUCCESS) {                                   \
-            fprintf(stderr, "cuBLAS error at %s:%d: code %d\n", __FILE__,      \
-                    __LINE__, static_cast<int>(st__));                         \
-            std::exit(EXIT_FAILURE);                                           \
+            throw std::runtime_error(std::string("cuBLAS error at ") +         \
+                                     __FILE__ + ":" + std::to_string(__LINE__) + \
+                                     ": code " + std::to_string(static_cast<int>(st__))); \
         }                                                                      \
     } while (0)
 
@@ -41,9 +41,9 @@ namespace vdna {
     do {                                                                       \
         cufftResult st__ = (call);                                             \
         if (st__ != CUFFT_SUCCESS) {                                           \
-            fprintf(stderr, "cuFFT error at %s:%d: code %d\n", __FILE__,       \
-                    __LINE__, static_cast<int>(st__));                         \
-            std::exit(EXIT_FAILURE);                                           \
+            throw std::runtime_error(std::string("cuFFT error at ") +          \
+                                     __FILE__ + ":" + std::to_string(__LINE__) + \
+                                     ": code " + std::to_string(static_cast<int>(st__))); \
         }                                                                      \
     } while (0)
 
@@ -53,7 +53,11 @@ struct ArenaScope {
     DeviceArena& arena;
     size_t saved;
     explicit ArenaScope(DeviceArena& a) : arena(a), saved(a.used()) {}
-    ~ArenaScope() { arena.set_used(saved); }
+    ~ArenaScope() noexcept {
+        if (saved <= arena.capacity()) {
+            arena.set_used(saved);
+        }
+    }
     ArenaScope(const ArenaScope&) = delete;
     ArenaScope& operator=(const ArenaScope&) = delete;
     ArenaScope(ArenaScope&&) = delete;
@@ -62,8 +66,10 @@ struct ArenaScope {
 
 struct StreamCaptureGuard {
     cudaStream_t stream;
+    VmmArena* arena = nullptr;
     bool active = false;
-    explicit StreamCaptureGuard(cudaStream_t s) : stream(s) {
+    explicit StreamCaptureGuard(cudaStream_t s, VmmArena* a = nullptr) : stream(s), arena(a) {
+        if (arena) arena->set_capturing(true);
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
         active = true;
     }
@@ -72,14 +78,20 @@ struct StreamCaptureGuard {
     void end(cudaGraph_t* out_graph) {
         if (active) {
             active = false;
-            CUDA_CHECK(cudaStreamEndCapture(stream, out_graph));
+            cudaError_t err = cudaStreamEndCapture(stream, out_graph);
+            if (arena) arena->set_capturing(false);
+            if (err != cudaSuccess) {
+                throw std::runtime_error(std::string("cudaStreamEndCapture failed: ") +
+                                         cudaGetErrorString(err));
+            }
         }
     }
-    ~StreamCaptureGuard() {
+    ~StreamCaptureGuard() noexcept {
         if (active) {
             cudaGraph_t discarded = nullptr;
             cudaStreamEndCapture(stream, &discarded);
             if (discarded) cudaGraphDestroy(discarded);
+            if (arena) arena->set_capturing(false);
         }
     }
 };

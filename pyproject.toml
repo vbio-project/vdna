@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vdna"
+version = "0.1.0"
+description = "Native C++/CUDA genomic foundation model inference and serving engine"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+pack = ["torch", "safetensors", "huggingface_hub", "numpy", "pyyaml"]
+dev = ["pytest"]
+
+[project.scripts]
+vdna-serve = "vdna.serve:main"
+
+[tool.setuptools.packages.find]
+include = ["vdna*"]
