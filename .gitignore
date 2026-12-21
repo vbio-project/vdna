@@ -1,0 +1,31 @@
+# Build outputs
+build/
+build-*/
+*.o
+*.a
+*.so
+*.cudw
+
+# Python environments & caches
+.venv/
+.venv-*/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Weights, fixtures caches, logs, temp files
+weights/
+tmp/
+logs/
+*.log
+*.out
+*.err
+*.pt
+*.pth
+*.safetensors
+*.bin
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
