@@ -14,6 +14,10 @@ dependencies = []
 pack = ["torch", "safetensors", "huggingface_hub", "numpy", "pyyaml"]
 dev = ["pytest"]
 
+[project.urls]
+Homepage = "https://github.com/vbio-project/vdna"
+Repository = "https://github.com/vbio-project/vdna"
+
 [project.scripts]
 vdna-serve = "vdna.serve:main"
 

@@ -1,6 +1,6 @@
 # `vdna`
 
-Standalone native C++17/CUDA inference and serving engine for genomic foundation models, part of [`vbio-project`](https://github.com/vbio-project).
+Standalone native C++17/CUDA inference and serving engine for genomic foundation models, part of [`vbio-project`](https://github.com/vbio-project) ([`vbio-project/vdna`](https://github.com/vbio-project/vdna)).
 
 ## Highlights
 
