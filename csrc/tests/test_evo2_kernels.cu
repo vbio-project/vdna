@@ -1,4 +1,5 @@
 #include "common/cuda_utils.cuh"
+#include "common/flash_attn_tc.cuh"
 #include "common/gemm_ops.cuh"
 #include "models/evo2/evo2_decode_kernels.cuh"
 #include "models/evo2/evo2_kernels.cuh"
@@ -466,6 +467,114 @@ void test_rope_flash_attn(cudaStream_t stream) {
 }
 
 // ----------------------------------------------------------------------------
+// Test 5b: BF16 Tensor Core FlashAttention-2 (Causal DH=128 MHA/GQA + ALiBi DH=64)
+// ----------------------------------------------------------------------------
+void test_flash_attn_tc_bf16(cudaStream_t stream) {
+    auto run_case = [&](const char* label, int L, int nH, int nKV, int dh,
+                        bool causal, vdna::ops::AttnBiasMode bias_mode, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+        const int H = nH * dh;
+        std::vector<float> h_q(nH * L * dh), h_k(nKV * L * dh), h_v(nKV * L * dh);
+        for (auto& v : h_q) v = dist(rng);
+        for (auto& v : h_k) v = dist(rng);
+        for (auto& v : h_v) v = dist(rng);
+        auto b_q = to_bf16_vec(h_q);
+        auto b_k = to_bf16_vec(h_k);
+        auto b_v = to_bf16_vec(h_v);
+
+        std::vector<float> h_slopes(nH, 0.0f);
+        if (bias_mode == vdna::ops::AttnBiasMode::ALiBi) {
+            for (int h = 0; h < nH; ++h) {
+                h_slopes[h] = std::pow(2.0f, -8.0f * (h + 1) / static_cast<float>(nH));
+            }
+        }
+
+        // FP64 reference computed from the exact BF16-quantized Q/K/V inputs
+        const double scale = 1.0 / std::sqrt(static_cast<double>(dh));
+        std::vector<double> ref(L * H, 0.0);
+        for (int h = 0; h < nH; ++h) {
+            int kv_h = (nKV == nH) ? h : (h / (nH / nKV));
+            for (int qi = 0; qi < L; ++qi) {
+                int j_end = causal ? (qi + 1) : L;
+                std::vector<double> scores(j_end);
+                double mx = -1e300;
+                for (int kj = 0; kj < j_end; ++kj) {
+                    double dot = 0.0;
+                    for (int d = 0; d < dh; ++d) {
+                        double qv = __bfloat162float(b_q[(h * L + qi) * dh + d]);
+                        double kv = __bfloat162float(b_k[(kv_h * L + kj) * dh + d]);
+                        dot += qv * kv;
+                    }
+                    double s = dot * scale;
+                    if (bias_mode == vdna::ops::AttnBiasMode::ALiBi) {
+                        s -= static_cast<double>(h_slopes[h]) * std::abs(qi - kj);
+                    }
+                    scores[kj] = s;
+                    if (s > mx) mx = s;
+                }
+                double sum = 0.0;
+                for (int kj = 0; kj < j_end; ++kj) {
+                    scores[kj] = std::exp(scores[kj] - mx);
+                    sum += scores[kj];
+                }
+                for (int d = 0; d < dh; ++d) {
+                    double acc = 0.0;
+                    for (int kj = 0; kj < j_end; ++kj) {
+                        double vv = __bfloat162float(b_v[(kv_h * L + kj) * dh + d]);
+                        acc += (scores[kj] / sum) * vv;
+                    }
+                    ref[qi * H + h * dh + d] = acc;
+                }
+            }
+        }
+
+        __nv_bfloat16 *d_q, *d_k, *d_v, *d_out;
+        float* d_slopes = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_q, b_q.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_k, b_k.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_v, b_v.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(L) * H * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(d_q, b_q.data(), b_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_k, b_k.data(), b_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v, b_v.data(), b_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        if (bias_mode == vdna::ops::AttnBiasMode::ALiBi) {
+            CUDA_CHECK(cudaMalloc(&d_slopes, nH * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(d_slopes, h_slopes.data(), nH * sizeof(float), cudaMemcpyHostToDevice));
+        }
+
+        vdna::ops::FlashAttnParams fa;
+        fa.L = L;
+        fa.nH = nH;
+        fa.nKV = nKV;
+        fa.dh = dh;
+        fa.scale = static_cast<float>(scale);
+        fa.causal = causal;
+        fa.bias_mode = bias_mode;
+        fa.alibi_slopes = d_slopes;
+        vdna::ops::launch_flash_attn<__nv_bfloat16>(d_q, d_k, d_v, d_out, fa, stream);
+
+        std::vector<__nv_bfloat16> got_b(static_cast<size_t>(L) * H);
+        CUDA_CHECK(cudaMemcpyAsync(got_b.data(), d_out, got_b.size() * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> got(got_b.size());
+        for (size_t i = 0; i < got.size(); ++i) got[i] = __bfloat162float(got_b[i]);
+
+        check_close(label, got, ref, 1.5e-2, 2.5e-2);
+
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_out);
+        if (d_slopes) cudaFree(d_slopes);
+    };
+
+    run_case("FlashAttn2 TC BF16 Causal d128 L=1",       1,   4, 4, 128, true,  vdna::ops::AttnBiasMode::None,  410);
+    run_case("FlashAttn2 TC BF16 Causal d128 L=17",      17,  4, 4, 128, true,  vdna::ops::AttnBiasMode::None,  411);
+    run_case("FlashAttn2 TC BF16 Causal d128 L=73 MHA",  73,  4, 4, 128, true,  vdna::ops::AttnBiasMode::None,  412);
+    run_case("FlashAttn2 TC BF16 Causal d128 L=257 GQA", 257, 8, 2, 128, true,  vdna::ops::AttnBiasMode::None,  413);
+    run_case("FlashAttn2 TC BF16 ALiBi d64 L=131",       131, 6, 6,  64, false, vdna::ops::AttnBiasMode::ALiBi, 414);
+}
+
+// ----------------------------------------------------------------------------
 // Test 6: Hopper Fast-Accum FP8 Emulator (+ native cuBLASLt FP8 on sm_89+)
 // ----------------------------------------------------------------------------
 void test_fp8_hopper_and_cublaslt(cudaStream_t stream) {
@@ -901,6 +1010,7 @@ int main() {
     test_inner_fir(stream, 128, true);
     test_hyena_li(stream);
     test_rope_flash_attn(stream);
+    test_flash_attn_tc_bf16(stream);
     test_fp8_hopper_and_cublaslt(stream);
     test_score_logits(stream);
     test_vmm_arena();

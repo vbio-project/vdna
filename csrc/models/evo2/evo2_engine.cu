@@ -1,6 +1,7 @@
 #include "evo2_engine.cuh"
 #include "evo2_decode_kernels.cuh"
 #include "evo2_kernels.cuh"
+#include "common/flash_attn_tc.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -691,14 +692,18 @@ void Evo2Engine::run_forward_impl(const std::vector<int32_t>& tokens,
             }
 
             ActT* attn_ctx = scratch_.alloc<ActT>(static_cast<size_t>(L) * H);
-            if (dh != 128) {
+            if (dh != 64 && dh != 128) {
                 throw std::runtime_error("Unsupported attention head_dim=" + std::to_string(dh));
             }
-            dim3 block(32, 16);
-            dim3 grid((L + 15) / 16, nH);
-            float scale = 1.0f / std::sqrt(static_cast<float>(dh));
-            causal_flash_attn_d128_kernel<ActT><<<grid, block, 0, stream_>>>(
-                Q, K, V_buf, attn_ctx, L, nH, nKV, scale);
+            vdna::ops::FlashAttnParams fa;
+            fa.L = L;
+            fa.nH = nH;
+            fa.nKV = nKV;
+            fa.dh = dh;
+            fa.scale = 1.0f / std::sqrt(static_cast<float>(dh));
+            fa.causal = true;
+            fa.bias_mode = vdna::ops::AttnBiasMode::None;
+            vdna::ops::launch_flash_attn<ActT>(Q, K, V_buf, attn_ctx, fa, stream_);
 
             if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
                 gemm_.linear_bf16(attn_ctx, lp.o_w, lp.o_b, m_out, L, H, H);
