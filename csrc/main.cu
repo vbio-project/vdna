@@ -22,7 +22,7 @@ void print_usage() {
                  "                    [--prepend-bos] [--reverse-complement] [--expected-loss <f>] [--eps <f>]\n"
                  "  vdna embed        --weights <model.cudw> --seq <DNA> --layer <name> [--layer <name>...]\n"
                  "                    [--out-dir <dir>] [--logits] [--fast | --exact] [--fp8-mode ...]\n"
-                 "  vdna generate     --weights <model.cudw> --prompt <DNA> [--n-tokens <N>]\n"
+                 "  vdna generate     --weights <model.cudw> --prompt <DNA> [--n-tokens <N>] [--batch-size <B>]\n"
                  "                    [--temperature <T>] [--top-k <K>] [--top-p <P>] [--seed <S>]\n"
                  "                    [--dna-only] [--no-graph] [--fast | --exact] [--fp8-mode ...]\n"
                  "  vdna check-decode --weights <model.cudw> [--seq <DNA> | --prompts-csv <csv>]\n"
@@ -155,17 +155,22 @@ int run_serve_loop(vdna::evo2::Evo2Engine& engine) {
                     << ",\"vmm_mapped_mb\":" << fmt_double(a.physical_mapped_bytes / (1024.0 * 1024.0), 2)
                     << ",\"vmm_peak_mb\":" << fmt_double(a.peak_used_bytes / (1024.0 * 1024.0), 2)
                     << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
-                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2) << "}";
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2)
+                    << ",\"prefix_cache_entries\":" << engine.prefix_cache_size() << "}";
                 emit_json_line(oss.str());
             } else if (op == "trim") {
                 int64_t keep_mb_raw = req.get_int64("keep_mb", 0);
                 if (keep_mb_raw < 0 || keep_mb_raw > (1LL << 30)) {
                     throw std::runtime_error("keep_mb out of valid range");
                 }
+                if (req.get_bool("clear_prefix_cache", false)) {
+                    engine.clear_prefix_cache();
+                }
                 size_t reclaimed = engine.trim_arena(static_cast<size_t>(keep_mb_raw) << 20);
                 std::ostringstream oss;
                 oss << "{\"id\":" << json_escape(req_id)
-                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2) << "}";
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2)
+                    << ",\"prefix_cache_entries\":" << engine.prefix_cache_size() << "}";
                 emit_json_line(oss.str());
             } else if (op == "score") {
                 std::string seq = req.get_string("seq");
@@ -199,7 +204,55 @@ int run_serve_loop(vdna::evo2::Evo2Engine& engine) {
                     << ",\"prefill_ms\":" << fmt_double(g.prefill_ms, 3)
                     << ",\"decode_ms\":" << fmt_double(g.decode_ms, 3)
                     << ",\"decode_tok_per_sec\":" << fmt_double(g.decode_tok_per_sec, 2)
-                    << ",\"graph_used\":" << (g.graph_used ? "true" : "false") << "}";
+                    << ",\"graph_used\":" << (g.graph_used ? "true" : "false")
+                    << ",\"prefix_cache_hit\":" << (g.prefix_cache_hit ? "true" : "false")
+                    << ",\"cached_prefix_tokens\":" << g.cached_prefix_tokens << "}";
+                emit_json_line(oss.str());
+            } else if (op == "generate_batch") {
+                std::vector<std::string> prompts;
+                auto it = req.obj.find("prompts");
+                if (it != req.obj.end() && it->second.is_array()) {
+                    for (const auto& item : it->second.arr) {
+                        if (item.type != JsonValue::Type::String || item.str.empty()) {
+                            throw std::runtime_error("generate_batch prompts must be non-empty strings");
+                        }
+                        prompts.push_back(item.str);
+                    }
+                } else {
+                    std::string p = req.get_string("prompt");
+                    int bs = req.get_int("batch_size", 1);
+                    if (bs <= 0) throw std::runtime_error("batch_size must be > 0");
+                    prompts.assign(static_cast<size_t>(bs), p);
+                }
+                if (prompts.empty()) throw std::runtime_error("generate_batch requires non-empty prompts");
+                vdna::evo2::SampleConfig sc;
+                sc.n_tokens = req.get_int("n_tokens", 128);
+                sc.temperature = static_cast<float>(req.get_double("temperature", 1.0));
+                sc.top_k = req.get_int("top_k", 4);
+                sc.top_p = static_cast<float>(req.get_double("top_p", 1.0));
+                sc.seed = static_cast<uint64_t>(req.get_int64("seed", 42));
+                sc.dna_only = req.get_bool("dna_only", false);
+                sc.use_cuda_graph = req.get_bool("use_cuda_graph", true);
+                auto br = engine.generate_batch(prompts, sc);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"batch_size\":" << br.items.size()
+                    << ",\"prefill_ms\":" << fmt_double(br.prefill_ms, 3)
+                    << ",\"decode_ms\":" << fmt_double(br.decode_ms, 3)
+                    << ",\"aggregate_tok_per_sec\":" << fmt_double(br.aggregate_tok_per_sec, 2)
+                    << ",\"graph_used\":" << (br.graph_used ? "true" : "false")
+                    << ",\"prefix_cache_hits\":" << br.prefix_cache_hits
+                    << ",\"sequences\":[";
+                for (size_t i = 0; i < br.items.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << json_escape(br.items[i].generated_seq);
+                }
+                oss << "],\"mean_logprobs\":[";
+                for (size_t i = 0; i < br.items.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << fmt_double(br.items[i].mean_logprob, 6);
+                }
+                oss << "]}";
                 emit_json_line(oss.str());
             } else {
                 emit_error_reply(req_id, "Unknown op: " + op);
@@ -235,6 +288,7 @@ int main(int argc, char** argv) {
     double eps = 1e-3;
     int prefill_len = 160;
     int decode_steps = 32;
+    int batch_size = 1;
     vdna::evo2::SampleConfig sample_cfg;
     vdna::evo2::PrecisionMode precision = vdna::evo2::PrecisionMode::Fast;
     vdna::evo2::Fp8Mode fp8_mode = vdna::evo2::Fp8Mode::Auto;
@@ -259,6 +313,7 @@ int main(int argc, char** argv) {
         else if (a == "--exact") precision = vdna::evo2::PrecisionMode::Exact;
         else if (a == "--fp8-mode") fp8_mode = parse_fp8_mode(need("--fp8-mode"));
         else if (a == "--n-tokens") sample_cfg.n_tokens = std::stoi(need("--n-tokens"));
+        else if (a == "--batch-size") batch_size = std::stoi(need("--batch-size"));
         else if (a == "--temperature") sample_cfg.temperature = std::stof(need("--temperature"));
         else if (a == "--top-k") sample_cfg.top_k = std::stoi(need("--top-k"));
         else if (a == "--top-p") sample_cfg.top_p = std::stof(need("--top-p"));
@@ -403,21 +458,41 @@ int main(int argc, char** argv) {
             if (weights_path.empty()) throw std::runtime_error("--weights is required");
             if (prompt.empty() && !seq.empty()) prompt = seq;
             if (prompt.empty()) throw std::runtime_error("generate requires --prompt <DNA>");
+            if (batch_size <= 0) throw std::runtime_error("--batch-size must be >= 1");
 
             vdna::evo2::Evo2Engine engine;
             engine.load(weights_path, precision, fp8_mode);
-            auto g = engine.generate(prompt, sample_cfg);
-            std::printf("vdna generate | %s (sm_%d) | mode=%s fp8=%s | graph=%s\n",
-                        vdna::get_device_name().c_str(), engine.device_sm(),
-                        precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
-                        fp8_mode_name(engine.resolved_fp8_mode()),
-                        g.graph_used ? "on" : "off");
-            std::printf("  prompt_len    : %zu\n", prompt.size());
-            std::printf("  generated_len : %zu\n", g.generated_tokens.size());
-            std::printf("  mean_logprob  : %.6f\n", g.mean_logprob);
-            std::printf("  prefill_ms    : %.2f ms\n", g.prefill_ms);
-            std::printf("  decode_ms     : %.2f ms (%.1f tok/s)\n", g.decode_ms, g.decode_tok_per_sec);
-            std::printf("  generated_seq : %s\n", g.generated_seq.c_str());
+            if (batch_size == 1) {
+                auto g = engine.generate(prompt, sample_cfg);
+                std::printf("vdna generate | %s (sm_%d) | mode=%s fp8=%s | graph=%s\n",
+                            vdna::get_device_name().c_str(), engine.device_sm(),
+                            precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
+                            fp8_mode_name(engine.resolved_fp8_mode()),
+                            g.graph_used ? "on" : "off");
+                std::printf("  prompt_len    : %zu\n", prompt.size());
+                std::printf("  generated_len : %zu\n", g.generated_tokens.size());
+                std::printf("  mean_logprob  : %.6f\n", g.mean_logprob);
+                std::printf("  prefill_ms    : %.2f ms\n", g.prefill_ms);
+                std::printf("  decode_ms     : %.2f ms (%.1f tok/s)\n", g.decode_ms, g.decode_tok_per_sec);
+                std::printf("  generated_seq : %s\n", g.generated_seq.c_str());
+            } else {
+                std::vector<std::string> prompts(static_cast<size_t>(batch_size), prompt);
+                auto br = engine.generate_batch(prompts, sample_cfg);
+                std::printf("vdna generate | %s (sm_%d) | mode=%s fp8=%s | B=%d graph=%s prefix_hits=%d\n",
+                            vdna::get_device_name().c_str(), engine.device_sm(),
+                            precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
+                            fp8_mode_name(engine.resolved_fp8_mode()),
+                            batch_size, br.graph_used ? "on" : "off", br.prefix_cache_hits);
+                std::printf("  prompt_len    : %zu\n", prompt.size());
+                std::printf("  generated_len : %d x %d\n", batch_size, sample_cfg.n_tokens);
+                std::printf("  prefill_ms    : %.2f ms\n", br.prefill_ms);
+                std::printf("  decode_ms     : %.2f ms (%.1f tok/s agg | %.1f tok/s/seq)\n",
+                            br.decode_ms, br.aggregate_tok_per_sec, br.aggregate_tok_per_sec / batch_size);
+                for (int b = 0; b < batch_size; ++b) {
+                    std::printf("  [%d] logp=%.6f seq=%s\n", b, br.items[b].mean_logprob,
+                                br.items[b].generated_seq.c_str());
+                }
+            }
             return 0;
         }
 

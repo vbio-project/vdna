@@ -135,8 +135,18 @@ class _MockWorker:
     def generate(self, prompt: str, n_tokens: int = 16, **kw):
         return {"ok": True, "sequence": "ACGT" * (n_tokens // 4), "mean_logprob": -0.35, "graph_used": True}
 
-    def trim(self, keep_mb: int = 0):
-        return {"ok": True, "reclaimed_mb": 64.0, "keep_mb": keep_mb}
+    def generate_batch(self, prompts: list[str], n_tokens: int = 16, **kw):
+        return {
+            "ok": True,
+            "batch_size": len(prompts),
+            "sequences": ["ACGT" * (n_tokens // 4) for _ in prompts],
+            "mean_logprobs": [-0.35 for _ in prompts],
+            "graph_used": True,
+            "prefix_cache_hits": max(0, len(prompts) - 1),
+        }
+
+    def trim(self, keep_mb: int = 0, clear_prefix_cache: bool = False):
+        return {"ok": True, "reclaimed_mb": 64.0, "keep_mb": keep_mb, "clear_prefix_cache": clear_prefix_cache}
 
 
 def test_http_server_and_client() -> None:
@@ -156,6 +166,8 @@ def test_http_server_and_client() -> None:
         assert sc["mean_nll"] == 0.42 and sc["num_tokens"] == 9 and sc["rc"] is True
         gen = cli.generate("ACGT", n_tokens=16)
         assert len(gen["sequence"]) == 16 and gen["graph_used"] is True
+        gb = cli.generate_batch(["ACGT", "ACGT", "TGCA"], n_tokens=16)
+        assert gb["batch_size"] == 3 and len(gb["sequences"]) == 3 and gb["graph_used"] is True
         assert cli.trim(0)["reclaimed_mb"] == 64.0
     finally:
         srv.shutdown()

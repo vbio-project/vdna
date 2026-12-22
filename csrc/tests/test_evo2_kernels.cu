@@ -686,6 +686,52 @@ void test_fp8_hopper_and_cublaslt(cudaStream_t stream) {
 
     cudaFree(d_x); cudaFree(d_xf); cudaFree(d_wq); cudaFree(d_sx); cudaFree(d_sw);
     cudaFree(d_y_f32); cudaFree(d_y_bf16);
+
+    // Hybrid-channel surgery overwrite (evo2_20b layer 23: in_proj_emul_cols)
+    {
+        const int N_full = 96, N_sub = 19;
+        std::vector<int64_t> h_cols(N_sub);
+        for (int c = 0; c < N_sub; ++c) h_cols[c] = (c * 5) % N_full;
+        std::vector<__nv_bfloat16> h_w_emul_t(K * N_sub);
+        for (int k = 0; k < K; ++k) {
+            for (int c = 0; c < N_sub; ++c) {
+                int src_col = static_cast<int>(h_cols[c]) % N;
+                float v = static_cast<float>(h_wq[src_col * K + k]);
+                h_w_emul_t[k * N_sub + c] = __float2bfloat16_rn(v);
+            }
+        }
+        float h_scales[2] = {sx, sw};
+        std::vector<float> h_y_init(M * N_full, -3.25f);
+        std::vector<double> ref_hyb(M * N_full, -3.25);
+        for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < N_sub; ++c) {
+                int src_col = static_cast<int>(h_cols[c]) % N;
+                ref_hyb[m * N_full + h_cols[c]] = ref_emul[m * N + src_col];
+            }
+        }
+
+        float *d_hx, *d_hs, *d_hy;
+        __nv_bfloat16* d_hwt;
+        int64_t* d_hc;
+        CUDA_CHECK(cudaMalloc(&d_hx, M * K * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_hs, 2 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_hy, M * N_full * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_hwt, K * N_sub * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_hc, N_sub * sizeof(int64_t)));
+        CUDA_CHECK(cudaMemcpy(d_hx, h_x_from_bf16.data(), M * K * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hs, h_scales, 2 * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hy, h_y_init.data(), M * N_full * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hwt, h_w_emul_t.data(), K * N_sub * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hc, h_cols.data(), N_sub * sizeof(int64_t), cudaMemcpyHostToDevice));
+
+        gemm.linear_fp8_hybrid_cols<float>(d_hx, d_hwt, d_hs, d_hc, d_hy, M, N_full, N_sub, K);
+        std::vector<float> got_hyb(M * N_full);
+        CUDA_CHECK(cudaMemcpyAsync(got_hyb.data(), d_hy, M * N_full * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check_close("20B Hybrid-Channel FP8 Surgery", got_hyb, ref_hyb, 1e-6, 1e-6);
+
+        cudaFree(d_hx); cudaFree(d_hs); cudaFree(d_hy); cudaFree(d_hwt); cudaFree(d_hc);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -992,7 +1038,187 @@ void test_gemv_fp8(cudaStream_t stream) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     check_close("Fused M=1 FP8-Weight GEMV", got, ref, 1e-4);
 
+    // Static W8A8 FP8 GEMV (both 16B-aligned K=512 and unaligned K=133)
+    const float sx = 0.025f;
+    auto run_w8a8 = [&](const char* label, int Nt, int Kt) {
+        std::vector<float> hx(Kt);
+        std::vector<__nv_fp8_e4m3> hw(Nt * Kt);
+        for (auto& v : hx) v = dist(rng);
+        for (auto& v : hw) v = __nv_fp8_e4m3(dist(rng) * 100.0f);
+        auto hxb = to_bf16_vec(hx);
+
+        std::vector<double> ref_f(Nt, 0.0), ref_b(Nt, 0.0);
+        for (int n = 0; n < Nt; ++n) {
+            double af = 0.0, ab = 0.0;
+            for (int k = 0; k < Kt; ++k) {
+                float wv = static_cast<float>(hw[n * Kt + k]);
+                float qf = static_cast<float>(__nv_fp8_e4m3(std::fmin(std::fmax(hx[k] / sx, -448.0f), 448.0f)));
+                float qb = static_cast<float>(__nv_fp8_e4m3(std::fmin(std::fmax(__bfloat162float(hxb[k]) / sx, -448.0f), 448.0f)));
+                af += static_cast<double>(wv) * qf;
+                ab += static_cast<double>(wv) * qb;
+            }
+            ref_f[n] = af * (sx * sw);
+            ref_b[n] = ab * (sx * sw);
+        }
+
+        float *tx, *ty, *tsx;
+        __nv_bfloat16 *txb, *tyb;
+        __nv_fp8_e4m3* tw;
+        CUDA_CHECK(cudaMalloc(&tx, Kt * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&ty, Nt * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&tsx, sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&txb, Kt * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&tyb, Nt * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&tw, Nt * Kt * sizeof(__nv_fp8_e4m3)));
+        CUDA_CHECK(cudaMemcpy(tx, hx.data(), Kt * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(txb, hxb.data(), Kt * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(tsx, &sx, sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(tw, hw.data(), Nt * Kt * sizeof(__nv_fp8_e4m3), cudaMemcpyHostToDevice));
+
+        gemv_fp8_static_w8a8_kernel<float><<<(Nt + 7) / 8, 256, 0, stream>>>(tx, tw, tsx, d_sw, ty, Nt, Kt);
+        gemv_fp8_static_w8a8_kernel<__nv_bfloat16><<<(Nt + 7) / 8, 256, 0, stream>>>(txb, tw, tsx, d_sw, tyb, Nt, Kt);
+
+        std::vector<float> gf(Nt);
+        std::vector<__nv_bfloat16> gb_raw(Nt);
+        CUDA_CHECK(cudaMemcpyAsync(gf.data(), ty, Nt * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(gb_raw.data(), tyb, Nt * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> gb(Nt);
+        for (int i = 0; i < Nt; ++i) gb[i] = __bfloat162float(gb_raw[i]);
+
+        check_close((std::string(label) + " FP32").c_str(), gf, ref_f, 1e-4);
+        check_close((std::string(label) + " BF16").c_str(), gb, ref_b, 2e-2, 2e-2);
+
+        cudaFree(tx); cudaFree(ty); cudaFree(tsx); cudaFree(txb); cudaFree(tyb); cudaFree(tw);
+    };
+    run_w8a8("Fused M=1 W8A8 FP8 GEMV K=512", 192, 512);
+    run_w8a8("Fused M=1 W8A8 FP8 GEMV K=133", 64, 133);
+
     cudaFree(d_x); cudaFree(d_y); cudaFree(d_sw); cudaFree(d_w);
+}
+
+// ----------------------------------------------------------------------------
+// Test 12: Batched B > 1 Decode Equivalence (Hyena SE/MR/LI + Attn Split-K)
+// Verifies heterogeneous d_pos[b] matches single-sequence decode bit-for-bit!
+// ----------------------------------------------------------------------------
+void test_batch_decode_equivalence(cudaStream_t stream) {
+    std::mt19937 rng(1212);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    const int B = 4, H = 64, S = 16, nH = 4, nKV = 2, dh = 128, max_len = 64;
+    const int H3 = 3 * H;
+    const int32_t h_pos[B] = {3, 17, 42, 9};
+
+    // 1. Batched Hyena-MR (ring buffer) vs single-sequence Hyena-MR
+    const int K = 128, KM1 = 127;
+    std::vector<float> h_z(B * H3), h_ss(B * 2 * H3), h_is(B * KM1 * H);
+    std::vector<float> h_sw(H3 * 3), h_cw(H * K), h_D(H);
+    for (auto& v : h_z) v = dist(rng);
+    for (auto& v : h_ss) v = dist(rng);
+    for (auto& v : h_is) v = dist(rng);
+    for (auto& v : h_sw) v = dist(rng);
+    for (auto& v : h_cw) v = dist(rng);
+    for (auto& v : h_D) v = dist(rng);
+    auto b_sw = to_bf16_vec(h_sw);
+    auto b_cw = to_bf16_vec(h_cw);
+    auto b_D = to_bf16_vec(h_D);
+
+    float *d_zb, *d_ssb, *d_isb, *d_gb;
+    float *d_zs, *d_sss, *d_iss, *d_gs;
+    __nv_bfloat16 *d_sw, *d_cw, *d_D;
+    int32_t *d_posb, *d_poss;
+    CUDA_CHECK(cudaMalloc(&d_zb, h_z.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ssb, h_ss.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_isb, h_is.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_gb, B * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_zs, H3 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sss, 2 * H3 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_iss, KM1 * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_gs, H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sw, b_sw.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_cw, b_cw.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_D, b_D.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_posb, B * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_poss, sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_zb, h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ssb, h_ss.data(), h_ss.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_isb, h_is.data(), h_is.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sw, b_sw.data(), b_sw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cw, b_cw.data(), b_cw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_D, b_D.data(), b_D.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_posb, h_pos, B * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    hyena_decode_fused_batch_kernel<float, 1><<<dim3((H + 255) / 256, B), 256, 0, stream>>>(
+        d_zb, d_sw, d_ssb, d_cw, nullptr, nullptr, d_isb, d_D, d_posb, d_gb, B, H, S, static_cast<size_t>(KM1) * H);
+
+    std::vector<float> got_hb(B * H);
+    std::vector<double> ref_hb(B * H);
+    CUDA_CHECK(cudaMemcpyAsync(got_hb.data(), d_gb, B * H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    for (int b = 0; b < B; ++b) {
+        CUDA_CHECK(cudaMemcpy(d_zs, h_z.data() + b * H3, H3 * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sss, h_ss.data() + b * 2 * H3, 2 * H3 * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_iss, h_is.data() + b * KM1 * H, KM1 * H * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_poss, &h_pos[b], sizeof(int32_t), cudaMemcpyHostToDevice));
+        hyena_decode_fused_kernel<float, 1><<<(H + 255) / 256, 256, 0, stream>>>(
+            d_zs, d_sw, d_sss, d_cw, nullptr, nullptr, d_iss, d_D, d_poss, d_gs, H, S);
+        std::vector<float> tmp(H);
+        CUDA_CHECK(cudaMemcpyAsync(tmp.data(), d_gs, H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int c = 0; c < H; ++c) ref_hb[b * H + c] = tmp[c];
+    }
+    check_close("Batched B=4 Hyena-MR Ring Decode", got_hb, ref_hb, 1e-7, 1e-7);
+
+    cudaFree(d_zb); cudaFree(d_ssb); cudaFree(d_isb); cudaFree(d_gb);
+    cudaFree(d_zs); cudaFree(d_sss); cudaFree(d_iss); cudaFree(d_gs);
+    cudaFree(d_sw); cudaFree(d_cw); cudaFree(d_D);
+
+    // 2. Batched Attention Split-K Decode (GQA nH=4, nKV=2, heterogeneous pos) vs single-seq
+    int qkv_dim = (nH + 2 * nKV) * dh;
+    size_t kv_slot = static_cast<size_t>(nKV) * max_len * dh;
+    std::vector<float> h_qkv(B * qkv_dim), h_kc(B * kv_slot), h_vc(B * kv_slot);
+    for (auto& v : h_qkv) v = dist(rng);
+    for (auto& v : h_kc) v = dist(rng);
+    for (auto& v : h_vc) v = dist(rng);
+
+    float *d_qkvb, *d_kcb, *d_vcb, *d_ob;
+    float *d_qkvs, *d_kcs, *d_vcs, *d_os;
+    CUDA_CHECK(cudaMalloc(&d_qkvb, h_qkv.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_kcb, h_kc.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_vcb, h_vc.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ob, B * nH * dh * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_qkvs, qkv_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_kcs, kv_slot * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_vcs, kv_slot * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_os, nH * dh * sizeof(float)));
+
+    CUDA_CHECK(cudaMemcpy(d_qkvb, h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kcb, h_kc.data(), h_kc.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vcb, h_vc.data(), h_vc.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    attn_decode_d128_batch_kernel<float><<<dim3(nH, B), dim3(32, 8), 0, stream>>>(
+        d_qkvb, d_kcb, d_vcb, d_posb, d_ob, B, nH, nKV, max_len, 10000.0, 1.0, scale);
+
+    std::vector<float> got_ab(B * nH * dh);
+    std::vector<double> ref_ab(B * nH * dh);
+    CUDA_CHECK(cudaMemcpyAsync(got_ab.data(), d_ob, got_ab.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    for (int b = 0; b < B; ++b) {
+        CUDA_CHECK(cudaMemcpy(d_qkvs, h_qkv.data() + b * qkv_dim, qkv_dim * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kcs, h_kc.data() + b * kv_slot, kv_slot * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vcs, h_vc.data() + b * kv_slot, kv_slot * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_poss, &h_pos[b], sizeof(int32_t), cudaMemcpyHostToDevice));
+        attn_decode_d128_kernel<float><<<nH, dim3(32, 8), 0, stream>>>(
+            d_qkvs, d_kcs, d_vcs, d_poss, d_os, nH, nKV, max_len, 10000.0, 1.0, scale);
+        std::vector<float> tmp(nH * dh);
+        CUDA_CHECK(cudaMemcpyAsync(tmp.data(), d_os, tmp.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int i = 0; i < nH * dh; ++i) ref_ab[b * nH * dh + i] = tmp[i];
+    }
+    check_close("Batched B=4 Attn Split-K GQA Decode", got_ab, ref_ab, 1e-7, 1e-7);
+
+    cudaFree(d_qkvb); cudaFree(d_kcb); cudaFree(d_vcb); cudaFree(d_ob);
+    cudaFree(d_qkvs); cudaFree(d_kcs); cudaFree(d_vcs); cudaFree(d_os);
+    cudaFree(d_posb); cudaFree(d_poss);
 }
 
 }  // namespace
@@ -1017,6 +1243,7 @@ int main() {
     test_hyena_decode_equivalence(stream);
     test_attn_decode_equivalence(stream);
     test_gemv_fp8(stream);
+    test_batch_decode_equivalence(stream);
 
     CUDA_CHECK(cudaStreamDestroy(stream));
     std::printf("\nResult: %s (%d failures)\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);

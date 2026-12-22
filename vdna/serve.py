@@ -93,8 +93,27 @@ def make_handler(worker: Any, api_key: str | None = None):
                         use_cuda_graph=bool(body.get("use_cuda_graph", True)),
                     )
                     self._send_json(HTTPStatus.OK, res)
+                elif self.path == "/v1/generate_batch":
+                    prompts = body.get("prompts")
+                    if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) and p for p in prompts):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "prompts must be a non-empty list of strings"})
+                        return
+                    res = worker.generate_batch(
+                        prompts,
+                        n_tokens=int(body.get("n_tokens", 128)),
+                        temperature=float(body.get("temperature", 1.0)),
+                        top_k=int(body.get("top_k", 4)),
+                        top_p=float(body.get("top_p", 1.0)),
+                        seed=int(body.get("seed", 42)),
+                        dna_only=bool(body.get("dna_only", False)),
+                        use_cuda_graph=bool(body.get("use_cuda_graph", True)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
                 elif self.path == "/v1/trim":
-                    res = worker.trim(keep_mb=int(body.get("keep_mb", 0)))
+                    res = worker.trim(
+                        keep_mb=int(body.get("keep_mb", 0)),
+                        clear_prefix_cache=bool(body.get("clear_prefix_cache", False)),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})

@@ -8,6 +8,8 @@
 #include <cufft.h>
 
 #include <cstdint>
+#include <list>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -72,6 +74,17 @@ struct GenerateResult {
     double decode_ms = 0.0;
     double decode_tok_per_sec = 0.0;
     bool graph_used = false;
+    bool prefix_cache_hit = false;
+    int cached_prefix_tokens = 0;
+};
+
+struct BatchGenerateResult {
+    std::vector<GenerateResult> items;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    double aggregate_tok_per_sec = 0.0;
+    bool graph_used = false;
+    int prefix_cache_hits = 0;
 };
 
 struct DecodeParityReport {
@@ -84,36 +97,38 @@ struct DecodeParityReport {
     bool passed = false;
 };
 
-// Persistent stateful KV + Hyena cache + CUDA Graph buffers for autoregressive decode.
+// Persistent stateful KV + Hyena cache + CUDA Graph buffers for autoregressive decode (B >= 1).
 struct Evo2DecodeState {
+    int batch_size = 1;
     int max_seq_len = 0;
     int cur_pos = 0;
+    std::vector<int32_t> cur_positions;  // [batch_size]
     bool is_bf16 = true;
 
     // Attention KV caches: one pair per layer (nullptr for Hyena layers)
-    std::vector<void*> k_cache;  // [nKV, max_seq_len, dh] (BF16 or FP32)
-    std::vector<void*> v_cache;  // [nKV, max_seq_len, dh]
+    std::vector<void*> k_cache;  // [B, nKV, max_seq_len, dh] (BF16 or FP32)
+    std::vector<void*> v_cache;  // [B, nKV, max_seq_len, dh]
 
     // Hyena states: one per layer (nullptr for Attn layers)
-    std::vector<void*> short_state;   // [2, 3H] (BF16 or FP32)
-    std::vector<float*> inner_state;  // SE:[6, H], MR:[127, H], LI:[H, 16] (all FP32)
+    std::vector<void*> short_state;   // [B, 2, 3H] (BF16 or FP32)
+    std::vector<float*> inner_state;  // [B, inner_stride] (all FP32)
 
-    // Fixed-address single-token step buffers (for 100% CUDA Graph capture!)
-    int32_t* d_token = nullptr;
-    int32_t* d_pos = nullptr;
-    float* d_logits = nullptr;
-    void* d_x = nullptr;
-    void* d_pre = nullptr;
-    void* d_m = nullptr;
-    void* d_post = nullptr;
-    void* d_z = nullptr;
-    void* d_g = nullptr;
-    void* d_qkv = nullptr;
-    void* d_attn_ctx = nullptr;
-    void* d_z1 = nullptr;
-    void* d_z2 = nullptr;
+    // Fixed-address step buffers (for 100% CUDA Graph capture at any B >= 1!)
+    int32_t* d_token = nullptr;  // [B]
+    int32_t* d_pos = nullptr;    // [B]
+    float* d_logits = nullptr;   // [B, V]
+    void* d_x = nullptr;         // [B, H]
+    void* d_pre = nullptr;       // [B, H]
+    void* d_m = nullptr;         // [B, H]
+    void* d_post = nullptr;      // [B, H]
+    void* d_z = nullptr;         // [B, 3H]
+    void* d_g = nullptr;         // [B, H]
+    void* d_qkv = nullptr;       // [B, (nH + 2*nKV) * dh]
+    void* d_attn_ctx = nullptr;  // [B, H]
+    void* d_z1 = nullptr;        // [B, D_mlp]
+    void* d_z2 = nullptr;        // [B, D_mlp]
 
-    // Captured decode graph (valid while pointers, max_seq_len, and VMM epoch unchanged)
+    // Captured decode graph (valid while pointers, B, max_seq_len, and VMM epoch unchanged)
     cudaGraphExec_t decode_graph_exec = nullptr;
     uint64_t graph_scratch_epoch = 0;
     size_t graph_scratch_bytes = 0;
@@ -132,7 +147,35 @@ struct Evo2DecodeState {
         graph_scratch_bytes = 0;
     }
 
-    void allocate(const Evo2Config& cfg, int max_len, bool bf16);
+    void allocate(const Evo2Config& cfg, int max_len, bool bf16, int batch = 1);
+    void release();
+};
+
+// Compact GPU snapshot of a prefilled prompt prefix (KV + Hyena states + last logits)
+struct Evo2PrefixSnapshot {
+    std::vector<int32_t> tokens;
+    int prefix_len = 0;
+    bool is_bf16 = true;
+    std::vector<float> last_logits;
+    std::vector<void*> k_cache;       // [nKV, prefix_len, dh]
+    std::vector<void*> v_cache;       // [nKV, prefix_len, dh]
+    std::vector<void*> short_state;   // [2, 3H]
+    std::vector<float*> inner_state;  // [inner_stride]
+
+    Evo2PrefixSnapshot() = default;
+    ~Evo2PrefixSnapshot() { release(); }
+    Evo2PrefixSnapshot(const Evo2PrefixSnapshot&) = delete;
+    Evo2PrefixSnapshot& operator=(const Evo2PrefixSnapshot&) = delete;
+
+    void capture_from(const Evo2DecodeState& state,
+                      const std::vector<int32_t>& toks,
+                      const std::vector<float>& logits,
+                      const Evo2Config& cfg,
+                      cudaStream_t stream);
+    void restore_to_slot(Evo2DecodeState& state,
+                         int batch_slot,
+                         const Evo2Config& cfg,
+                         cudaStream_t stream) const;
     void release();
 };
 
@@ -157,10 +200,13 @@ public:
     int device_sm() const { return gemm_.sm(); }
     VmmStats arena_stats() const { return scratch_.stats(); }
     size_t trim_arena(size_t keep_bytes = 0) {
-        // Invalidate any captured decode graph that may reference trimmed VMM scratch pages
+        // Invalidate any captured decode graphs that may reference trimmed VMM scratch pages
         cached_decode_state_.invalidate_graph();
+        cached_batch_state_.invalidate_graph();
         return scratch_.trim_physical(keep_bytes);
     }
+    void clear_prefix_cache() { prefix_cache_.clear(); }
+    size_t prefix_cache_size() const { return prefix_cache_.size(); }
 
     // Byte-level CharLevelTokenizer(512)
     static std::vector<int32_t> tokenize(const std::string& seq, bool prepend_bos = false);
@@ -191,7 +237,15 @@ public:
                      std::vector<float>& out_logits,
                      bool use_cuda_graph = true);
 
+    void decode_step_batch(const std::vector<int32_t>& token_ids,
+                           Evo2DecodeState& state,
+                           std::vector<float>& out_logits,
+                           bool use_cuda_graph = true);
+
     GenerateResult generate(const std::string& prompt, const SampleConfig& sc);
+
+    BatchGenerateResult generate_batch(const std::vector<std::string>& prompts,
+                                       const SampleConfig& sc);
 
     // Exact consistency self-test: compares single-pass prefill logits on `tokens`
     // against prefill(tokens[0..split-1]) + step-by-step decode(tokens[split..L-1]).
@@ -288,7 +342,17 @@ private:
     bool fft_valid_ = false;
     int fft_batch_ = 0;
     int fft_n_ = 0;
+    const Evo2PrefixSnapshot* find_prefix_match(const std::vector<int32_t>& tokens,
+                                                bool& exact_match);
+    void store_prefix_snapshot(const Evo2DecodeState& state,
+                               const std::vector<int32_t>& tokens,
+                               const std::vector<float>& last_logits);
+
+    static constexpr size_t kMaxPrefixCacheEntries = 8;
+
     Evo2DecodeState cached_decode_state_;
+    Evo2DecodeState cached_batch_state_;
+    std::list<std::unique_ptr<Evo2PrefixSnapshot>> prefix_cache_;
     bool loaded_ = false;
 };
 

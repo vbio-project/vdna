@@ -190,6 +190,177 @@ __global__ void gemv_fp8_dequant_kernel(
     }
 }
 
+// Fused M=1 static per-tensor W8A8 FP8 E4M3 GEMV (zero scratch, 100% CUDA-Graph safe):
+//   xq[k] = e4m3fn(clamp(x[k] / input_scale, -448, 448))
+//   y[n]  = (sum_k float(W_fp8[n, k]) * float(xq[k])) * (input_scale * weight_scale)
+// Uses 16B vectorized weight loads when K and row pointer are 16B-aligned (all Evo 2 shapes).
+template <typename ActT>
+__global__ void gemv_fp8_static_w8a8_kernel(
+    const ActT* __restrict__ x,               // [K]
+    const __nv_fp8_e4m3* __restrict__ W_fp8,  // [N, K]
+    const float* __restrict__ d_input_scale,  // [1]
+    const float* __restrict__ d_weight_scale, // [1]
+    ActT* __restrict__ y,                     // [N]
+    int N, int K) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= N) return;
+
+    const float xs = d_input_scale[0];
+    const float ws = d_weight_scale[0];
+    const float inv_xs = (xs > 0.0f) ? (1.0f / xs) : 0.0f;
+    const __nv_fp8_e4m3* wrow = W_fp8 + static_cast<size_t>(warp_id) * K;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(wrow) & 15u) == 0) && ((K & 15) == 0);
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(wrow) & 3u) == 0);
+    float acc = 0.0f;
+
+    auto read_xq = [&](int kk) -> float {
+        float xv;
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            xv = __bfloat162float(x[kk]);
+        } else {
+            xv = x[kk];
+        }
+        float q = fminf(fmaxf(xv * inv_xs, -448.0f), 448.0f);
+        return static_cast<float>(__nv_fp8_e4m3(q));
+    };
+
+    auto dot4 = [&](uint32_t packed, int base_k) -> float {
+        __nv_fp8_e4m3 w0, w1, w2, w3;
+        w0.__x = static_cast<uint8_t>(packed & 0xFFu);
+        w1.__x = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+        w2.__x = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+        w3.__x = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+        return static_cast<float>(w0) * read_xq(base_k) +
+               static_cast<float>(w1) * read_xq(base_k + 1) +
+               static_cast<float>(w2) * read_xq(base_k + 2) +
+               static_cast<float>(w3) * read_xq(base_k + 3);
+    };
+
+    if (aligned16) {
+        for (int k = lane * 16; k < K; k += 512) {
+            uint4 p = *reinterpret_cast<const uint4*>(wrow + k);
+            acc += dot4(p.x, k) + dot4(p.y, k + 4) + dot4(p.z, k + 8) + dot4(p.w, k + 12);
+        }
+    } else if (aligned4) {
+        for (int k = lane * 4; k < K; k += 128) {
+            if (k + 3 < K) {
+                uint32_t p = *reinterpret_cast<const uint32_t*>(wrow + k);
+                acc += dot4(p, k);
+            } else {
+                for (int kk = k; kk < K; ++kk) {
+                    acc += static_cast<float>(wrow[kk]) * read_xq(kk);
+                }
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            acc += static_cast<float>(wrow[k]) * read_xq(k);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    }
+    if (lane == 0) {
+        float val = acc * (xs * ws);
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            y[warp_id] = __float2bfloat16_rn(val);
+        } else {
+            y[warp_id] = val;
+        }
+    }
+}
+
+// Batched M=B zero-scratch FP8 GEMV kernels (grid.y = batch index b, 100% CUDA-Graph safe):
+//   X[B, K], W_fp8[N, K] -> Y[B, N]
+template <typename ActT, bool STATIC_W8A8>
+__global__ void gemv_fp8_batch_kernel(
+    const ActT* __restrict__ X,               // [B, K]
+    const __nv_fp8_e4m3* __restrict__ W_fp8,  // [N, K]
+    const float* __restrict__ d_input_scale,  // [1] (unused when !STATIC_W8A8)
+    const float* __restrict__ d_weight_scale, // [1]
+    ActT* __restrict__ Y,                     // [B, N]
+    int B, int N, int K) {
+    const int b = static_cast<int>(blockIdx.y);
+    const int warp_id = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (b >= B || warp_id >= N) return;
+
+    const ActT* x = X + static_cast<size_t>(b) * K;
+    ActT* y = Y + static_cast<size_t>(b) * N;
+    const float ws = d_weight_scale[0];
+    const float xs = STATIC_W8A8 ? d_input_scale[0] : 1.0f;
+    const float inv_xs = (STATIC_W8A8 && xs > 0.0f) ? (1.0f / xs) : 0.0f;
+    const __nv_fp8_e4m3* wrow = W_fp8 + static_cast<size_t>(warp_id) * K;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(wrow) & 15u) == 0) && ((K & 15) == 0);
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(wrow) & 3u) == 0);
+    float acc = 0.0f;
+
+    auto read_x = [&](int kk) -> float {
+        float xv;
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            xv = __bfloat162float(x[kk]);
+        } else {
+            xv = x[kk];
+        }
+        if constexpr (STATIC_W8A8) {
+            float q = fminf(fmaxf(xv * inv_xs, -448.0f), 448.0f);
+            return static_cast<float>(__nv_fp8_e4m3(q));
+        } else {
+            return xv;
+        }
+    };
+
+    auto dot4 = [&](uint32_t packed, int base_k) -> float {
+        __nv_fp8_e4m3 w0, w1, w2, w3;
+        w0.__x = static_cast<uint8_t>(packed & 0xFFu);
+        w1.__x = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+        w2.__x = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+        w3.__x = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+        return static_cast<float>(w0) * read_x(base_k) +
+               static_cast<float>(w1) * read_x(base_k + 1) +
+               static_cast<float>(w2) * read_x(base_k + 2) +
+               static_cast<float>(w3) * read_x(base_k + 3);
+    };
+
+    if (aligned16) {
+        for (int k = lane * 16; k < K; k += 512) {
+            uint4 p = *reinterpret_cast<const uint4*>(wrow + k);
+            acc += dot4(p.x, k) + dot4(p.y, k + 4) + dot4(p.z, k + 8) + dot4(p.w, k + 12);
+        }
+    } else if (aligned4) {
+        for (int k = lane * 4; k < K; k += 128) {
+            if (k + 3 < K) {
+                uint32_t p = *reinterpret_cast<const uint32_t*>(wrow + k);
+                acc += dot4(p, k);
+            } else {
+                for (int kk = k; kk < K; ++kk) {
+                    acc += static_cast<float>(wrow[kk]) * read_x(kk);
+                }
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            acc += static_cast<float>(wrow[k]) * read_x(k);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    }
+    if (lane == 0) {
+        float val = acc * (STATIC_W8A8 ? (xs * ws) : ws);
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            y[warp_id] = __float2bfloat16_rn(val);
+        } else {
+            y[warp_id] = val;
+        }
+    }
+}
+
 // ============================================================================
 // Exact Software Model of Hopper FP8 "Fast Accumulation" GEMM
 // Matches evo2_flash/fp8_emul.py bit-for-bit:
@@ -294,6 +465,107 @@ __global__ void hopper_fast_accum_fp8_gemm_kernel(
             Y[static_cast<size_t>(row) * N + col] = __float2bfloat16_rn(val);
         } else {
             Y[static_cast<size_t>(row) * N + col] = val;
+        }
+    }
+}
+
+// Fused Hopper 13-bit fast-accum FP8 hybrid-channel surgery kernel (evo2_20b layer 23).
+// Computes ONLY the `N_sub` sensitive output columns using `W_emul_t[K, N_sub]` (unscaled
+// E4M3 values stored as BF16) and `d_scales[2] = {input_scale, weight_scale}`, overwriting
+// `Y[m, cols[c]]` in-place with zero scratch allocation (100% CUDA-Graph safe for M=1 decode!).
+template <typename ActT>
+__global__ void hopper_fast_accum_fp8_hybrid_cols_kernel(
+    const ActT* __restrict__ X,                   // [M, K]
+    const __nv_bfloat16* __restrict__ W_emul_t,   // [K, N_sub] (exact E4M3 values in BF16)
+    const float* __restrict__ d_scales,           // [2]: {input_scale, weight_scale}
+    const int64_t* __restrict__ cols,             // [N_sub] output column indices in [0, N_full)
+    ActT* __restrict__ Y,                         // [M, N_full] updated in-place
+    int M, int N_full, int N_sub, int K) {
+    constexpr int BM = 16;
+    constexpr int BN = 16;
+    constexpr int G = 32;
+    constexpr int F = 13;
+
+    __shared__ float sX[BM][G];
+    __shared__ float sW[BN][G];
+    __shared__ int sEx[BM][G];
+    __shared__ int sEw[BN][G];
+
+    const int tx = threadIdx.x;  // 0..15
+    const int ty = threadIdx.y;  // 0..15
+    const int row = blockIdx.x * BM + ty;
+    const int sub_col = blockIdx.y * BN + tx;
+    const float xs = d_scales[0];
+    const float ws = d_scales[1];
+    const float inv_xs = (xs > 0.0f) ? (1.0f / xs) : 0.0f;
+
+    float acc = 0.0f;
+
+    for (int k0 = 0; k0 < K; k0 += G) {
+        // Cooperatively load BM x 32 tile of quantized X and 32 x BN tile of W_emul_t
+        for (int s = 0; s < 2; ++s) {
+            int kk = tx + s * 16;
+            int g_k = k0 + kk;
+            float xv = 0.0f;
+            if (row < M && g_k < K) {
+                float raw;
+                if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+                    raw = __bfloat162float(X[static_cast<size_t>(row) * K + g_k]);
+                } else {
+                    raw = X[static_cast<size_t>(row) * K + g_k];
+                }
+                float q = fminf(fmaxf(raw * inv_xs, -448.0f), 448.0f);
+                xv = static_cast<float>(__nv_fp8_e4m3(q));
+            }
+            sX[ty][kk] = xv;
+            sEx[ty][kk] = fp8_exp_floor(xv);
+
+            // Coalesced load along N_sub: ty indexes k_off in [0..15] (+16 on s=1), tx indexes BN
+            int k_loc = ty + s * 16;
+            int g_kw = k0 + k_loc;
+            float wv = 0.0f;
+            if (g_kw < K && sub_col < N_sub) {
+                wv = __bfloat162float(W_emul_t[static_cast<size_t>(g_kw) * N_sub + sub_col]);
+            }
+            sW[tx][k_loc] = wv;
+            sEw[tx][k_loc] = fp8_exp_floor(wv);
+        }
+        __syncthreads();
+
+        if (row < M && sub_col < N_sub) {
+            int emax = fp8_exp_floor(acc);
+            #pragma unroll
+            for (int kk = 0; kk < G; ++kk) {
+                int e = sEx[ty][kk] + sEw[tx][kk];
+                if (e > emax) emax = e;
+            }
+            if (emax > -50000) {
+                float ulp = fp8_pow2(emax - F);
+                float inv = fp8_pow2(F - emax);
+                float s = fp8_trunc_to_ulp(acc, inv, ulp);
+                #pragma unroll
+                for (int kk = 0; kk < G; ++kk) {
+                    float prod = sX[ty][kk] * sW[tx][kk];
+                    s += fp8_trunc_to_ulp(prod, inv, ulp);
+                }
+                if (s == 0.0f) {
+                    acc = 0.0f;
+                } else {
+                    int ea = fp8_exp_floor(s);
+                    acc = fp8_trunc_to_ulp(s, fp8_pow2(F - ea), fp8_pow2(ea - F));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < M && sub_col < N_sub) {
+        int64_t dst_c = cols[sub_col];
+        float val = acc * (xs * ws);
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            Y[static_cast<size_t>(row) * N_full + dst_c] = __float2bfloat16_rn(val);
+        } else {
+            Y[static_cast<size_t>(row) * N_full + dst_c] = val;
         }
     }
 }
@@ -430,6 +702,7 @@ public:
 
     // Native cuBLASLt static per-tensor E4M3 W8A8 GEMM (sm_89+):
     //   X_bf16 [M, K], W_fp8 [N, K], d_input_scale [1], d_weight_scale [1] -> Y_bf16 [M, N]
+    // Uses zero-scratch fused W8A8 FP8 GEMV for M=1 decode (no M=16 padding, CUDA-Graph safe!).
     void linear_fp8_static_bf16(const __nv_bfloat16* X,
                                 const __nv_fp8_e4m3* W_fp8,
                                 const float* d_input_scale,
@@ -438,6 +711,14 @@ public:
                                 int M, int N, int K,
                                 DeviceArena& scratch) const {
         if (M <= 0 || N <= 0 || K <= 0) return;
+        if (M == 1) {
+            int warps_per_block = 8;
+            int threads = warps_per_block * 32;
+            int blocks = (N + warps_per_block - 1) / warps_per_block;
+            gemv_fp8_static_w8a8_kernel<__nv_bfloat16><<<blocks, threads, 0, stream_>>>(
+                X, W_fp8, d_input_scale, d_weight_scale, Y, N, K);
+            return;
+        }
         if (!has_fp8_tc()) {
             throw std::runtime_error("linear_fp8_static_bf16 requires sm_89+ (FP8 Tensor Cores)");
         }
@@ -556,6 +837,35 @@ public:
         dim3 grid((M + 15) / 16, (N + 15) / 16);
         hopper_fast_accum_fp8_gemm_kernel<float><<<grid, block, 0, stream_>>>(
             X_q, W_fp8, d_input_scale, d_weight_scale, Y, M, N, K);
+    }
+
+    // Zero-scratch batched M=B FP8 GEMV for CUDA-Graph-safe decode (B >= 1)
+    template <typename ActT, bool STATIC_W8A8>
+    void linear_fp8_decode_batch(const ActT* X,
+                                 const __nv_fp8_e4m3* W_fp8,
+                                 const float* d_input_scale,
+                                 const float* d_weight_scale,
+                                 ActT* Y,
+                                 int B, int N, int K) const {
+        if (B <= 0 || N <= 0 || K <= 0) return;
+        dim3 grid((N + 7) / 8, B);
+        gemv_fp8_batch_kernel<ActT, STATIC_W8A8><<<grid, 256, 0, stream_>>>(
+            X, W_fp8, d_input_scale, d_weight_scale, Y, B, N, K);
+    }
+
+    // Zero-scratch Hopper 13-bit fast-accum hybrid-channel overwrite for 20B surgery layers
+    template <typename ActT>
+    void linear_fp8_hybrid_cols(const ActT* X,
+                                const __nv_bfloat16* W_emul_t,
+                                const float* d_scales,
+                                const int64_t* cols,
+                                ActT* Y_inout,
+                                int M, int N_full, int N_sub, int K) const {
+        if (M <= 0 || N_sub <= 0 || K <= 0) return;
+        dim3 block(16, 16);
+        dim3 grid((M + 15) / 16, (N_sub + 15) / 16);
+        hopper_fast_accum_fp8_hybrid_cols_kernel<ActT><<<grid, block, 0, stream_>>>(
+            X, W_emul_t, d_scales, cols, Y_inout, M, N_full, N_sub, K);
     }
 
     // Dequantize E4M3 weight to BF16/FP32 and run standard GEMM (for sm_80 surgery layers > 0)

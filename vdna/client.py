@@ -103,8 +103,8 @@ class VDnaLocalWorker:
     def stats(self) -> dict[str, Any]:
         return self.request("stats")
 
-    def trim(self, keep_mb: int = 0) -> dict[str, Any]:
-        return self.request("trim", keep_mb=keep_mb)
+    def trim(self, keep_mb: int = 0, *, clear_prefix_cache: bool = False) -> dict[str, Any]:
+        return self.request("trim", keep_mb=keep_mb, clear_prefix_cache=clear_prefix_cache)
 
     def score(
         self,
@@ -155,6 +155,30 @@ class VDnaLocalWorker:
         return self.request(
             "generate",
             prompt=prompt,
+            n_tokens=n_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            seed=seed,
+            dna_only=dna_only,
+            use_cuda_graph=use_cuda_graph,
+        )
+
+    def generate_batch(
+        self,
+        prompts: list[str],
+        *,
+        n_tokens: int = 128,
+        temperature: float = 1.0,
+        top_k: int = 4,
+        top_p: float = 1.0,
+        seed: int = 42,
+        dna_only: bool = False,
+        use_cuda_graph: bool = True,
+    ) -> dict[str, Any]:
+        return self.request(
+            "generate_batch",
+            prompts=prompts,
             n_tokens=n_tokens,
             temperature=temperature,
             top_k=top_k,
@@ -242,5 +266,30 @@ class VDnaClient:
             },
         )
 
-    def trim(self, keep_mb: int = 0) -> dict[str, Any]:
-        return self._call("POST", "/v1/trim", {"keep_mb": keep_mb})
+    def generate_batch(
+        self,
+        prompts: list[str],
+        *,
+        n_tokens: int = 128,
+        temperature: float = 1.0,
+        top_k: int = 4,
+        top_p: float = 1.0,
+        seed: int = 42,
+        dna_only: bool = False,
+    ) -> dict[str, Any]:
+        return self._call(
+            "POST",
+            "/v1/generate_batch",
+            {
+                "prompts": prompts,
+                "n_tokens": n_tokens,
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+                "seed": seed,
+                "dna_only": dna_only,
+            },
+        )
+
+    def trim(self, keep_mb: int = 0, *, clear_prefix_cache: bool = False) -> dict[str, Any]:
+        return self._call("POST", "/v1/trim", {"keep_mb": keep_mb, "clear_prefix_cache": clear_prefix_cache})

@@ -363,5 +363,257 @@ __global__ void attn_decode_d128_kernel(
     }
 }
 
+// ============================================================================
+// Phase 2D: Batched B >= 1 Fused Hyena & Attention Decode Kernels (CUDA-Graph Safe!)
+//   blockIdx.y = batch index b in [0, B); per-sequence d_pos[b] supports
+//   heterogeneous prompt lengths inside a single lockstep CUDA Graph!
+// ============================================================================
+
+template <typename ActT, int MODE>
+__global__ void hyena_decode_fused_batch_kernel(
+    const ActT* __restrict__ z_all,            // [B, 3H]
+    const __nv_bfloat16* __restrict__ short_w, // [3H, 3]
+    ActT* __restrict__ short_state_all,        // [B, 2, 3H] in-place
+    const __nv_bfloat16* __restrict__ conv_w,  // [H, K] (MODE 0/1)
+    const float* __restrict__ log_poles,       // [H, S] (MODE 2)
+    const float* __restrict__ residues,        // [H, S] (MODE 2)
+    float* __restrict__ inner_state_all,       // [B, inner_stride] FP32
+    const __nv_bfloat16* __restrict__ D,       // [H] or nullptr
+    const int32_t* __restrict__ d_pos,         // [B]
+    ActT* __restrict__ g_out_all,              // [B, H]
+    int B, int H, int S, size_t inner_stride) {
+    int b = static_cast<int>(blockIdx.y);
+    int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= B || c >= H) return;
+    int H3 = 3 * H;
+
+    const ActT* z = z_all + static_cast<size_t>(b) * H3;
+    ActT* short_state = short_state_all + static_cast<size_t>(b) * 2 * H3;
+    float* inner_state = inner_state_all + static_cast<size_t>(b) * inner_stride;
+    ActT* g_out = g_out_all + static_cast<size_t>(b) * H;
+
+    auto step_short = [&](int ch) -> float {
+        float c0 = to_f32(short_state[ch]);
+        float c1 = to_f32(short_state[H3 + ch]);
+        float xn = to_f32(z[ch]);
+        const __nv_bfloat16* w = short_w + static_cast<size_t>(ch) * 3;
+        float out = c0 * __bfloat162float(w[0]) +
+                    c1 * __bfloat162float(w[1]) +
+                    xn * __bfloat162float(w[2]);
+        short_state[ch] = from_f32<ActT>(c1);
+        short_state[H3 + ch] = from_f32<ActT>(xn);
+        return to_f32(from_f32<ActT>(out));
+    };
+
+    float x2 = step_short(3 * c);
+    float x1 = step_short(3 * c + 1);
+    float v  = step_short(3 * c + 2);
+    float u  = to_f32(from_f32<ActT>(x1 * v));
+
+    float y = 0.0f;
+    if constexpr (MODE == 0) {
+        constexpr int K = 7;
+        const __nv_bfloat16* wc = conv_w + static_cast<size_t>(c) * K;
+        float acc = inner_state[c] * __bfloat162float(wc[0]);
+        #pragma unroll
+        for (int k = 1; k < K - 1; ++k) {
+            float cur = inner_state[static_cast<size_t>(k) * H + c];
+            acc += cur * __bfloat162float(wc[k]);
+            inner_state[static_cast<size_t>(k - 1) * H + c] = cur;
+        }
+        inner_state[static_cast<size_t>(K - 2) * H + c] = u;
+        acc += u * __bfloat162float(wc[K - 1]);
+        y = to_f32(from_f32<ActT>(acc));
+    } else if constexpr (MODE == 1) {
+        constexpr int K = 128;
+        constexpr int KM1 = 127;
+        int head = d_pos[b] % KM1;
+        const __nv_bfloat16* wc = conv_w + static_cast<size_t>(c) * K;
+        float acc = 0.0f;
+        int slot = head;
+        for (int k = 0; k < KM1; ++k) {
+            acc += inner_state[static_cast<size_t>(slot) * H + c] * __bfloat162float(wc[k]);
+            ++slot;
+            if (slot == KM1) slot = 0;
+        }
+        acc += u * __bfloat162float(wc[K - 1]);
+        inner_state[static_cast<size_t>(head) * H + c] = u;
+        y = to_f32(from_f32<ActT>(acc));
+    } else {
+        float* sc = inner_state + static_cast<size_t>(c) * S;
+        const float* lc = log_poles + static_cast<size_t>(c) * S;
+        const float* rc = residues + static_cast<size_t>(c) * S;
+        float acc = 0.0f;
+        for (int s = 0; s < S; ++s) {
+            float st = sc[s] * expf(lc[s]) + u;
+            sc[s] = st;
+            acc += rc[s] * st;
+        }
+        y = to_f32(from_f32<ActT>(acc));
+    }
+
+    if (D != nullptr) {
+        y = to_f32(from_f32<ActT>(y + __bfloat162float(D[c]) * u));
+    }
+    g_out[c] = from_f32<ActT>(y * x2);
+}
+
+template <typename ActT>
+__global__ void attn_decode_d128_batch_kernel(
+    const ActT* __restrict__ qkv_all,  // [B, (nH + 2*nKV) * 128]
+    ActT* __restrict__ K_cache_all,    // [B, nKV, max_len, 128]
+    ActT* __restrict__ V_cache_all,    // [B, nKV, max_len, 128]
+    const int32_t* __restrict__ d_pos, // [B]
+    ActT* __restrict__ out_all,        // [B, nH * 128]
+    int B, int nH, int nKV, int max_len,
+    double rope_theta, double rope_scale, float attn_scale) {
+    constexpr int DH = 128;
+    constexpr int HALF = 64;
+    constexpr int NWARPS = 8;
+
+    int h = static_cast<int>(blockIdx.x);
+    int b = static_cast<int>(blockIdx.y);
+    if (b >= B || h >= nH) return;
+
+    int group_size = nH / nKV;
+    int kv_h = h / group_size;
+    int lane = threadIdx.x;  // 0..31
+    int wid = threadIdx.y;   // 0..7
+    int tid = wid * 32 + lane;
+    int pos = d_pos[b];
+
+    const ActT* qkv = qkv_all + static_cast<size_t>(b) * (nH + 2 * nKV) * DH;
+    size_t kv_batch_stride = static_cast<size_t>(nKV) * max_len * DH;
+    ActT* K_cache = K_cache_all + static_cast<size_t>(b) * kv_batch_stride;
+    ActT* V_cache = V_cache_all + static_cast<size_t>(b) * kv_batch_stride;
+    ActT* out = out_all + static_cast<size_t>(b) * nH * DH;
+
+    __shared__ float sQ[DH];
+    __shared__ float sK_cur[DH];
+    __shared__ float sV_cur[DH];
+    __shared__ float sM[NWARPS];
+    __shared__ float sL[NWARPS];
+    __shared__ float sO[NWARPS][DH];
+
+    if (tid < HALF) {
+        int j = tid;
+        double inv_freq = pow(rope_theta, -2.0 * static_cast<double>(j) / static_cast<double>(DH));
+        double angle = (static_cast<double>(pos) / rope_scale) * inv_freq;
+        float c = static_cast<float>(cos(angle));
+        float s = static_cast<float>(sin(angle));
+
+        int q_off = h * DH;
+        float q0 = to_f32(qkv[q_off + j]);
+        float q1 = to_f32(qkv[q_off + j + HALF]);
+        sQ[j]        = to_f32(from_f32<ActT>(q0 * c - q1 * s));
+        sQ[j + HALF] = to_f32(from_f32<ActT>(q0 * s + q1 * c));
+
+        int k_off = nH * DH + kv_h * DH;
+        float k0 = to_f32(qkv[k_off + j]);
+        float k1 = to_f32(qkv[k_off + j + HALF]);
+        ActT rk0 = from_f32<ActT>(k0 * c - k1 * s);
+        ActT rk1 = from_f32<ActT>(k0 * s + k1 * c);
+        sK_cur[j]        = to_f32(rk0);
+        sK_cur[j + HALF] = to_f32(rk1);
+
+        int v_off = (nH + nKV) * DH + kv_h * DH;
+        ActT rv0 = qkv[v_off + j];
+        ActT rv1 = qkv[v_off + j + HALF];
+        sV_cur[j]        = to_f32(rv0);
+        sV_cur[j + HALF] = to_f32(rv1);
+
+        if (h % group_size == 0) {
+            size_t kv_dst = (static_cast<size_t>(kv_h) * max_len + pos) * DH;
+            K_cache[kv_dst + j]        = rk0;
+            K_cache[kv_dst + j + HALF] = rk1;
+            V_cache[kv_dst + j]        = rv0;
+            V_cache[kv_dst + j + HALF] = rv1;
+        }
+    }
+    __syncthreads();
+
+    float q0r = sQ[lane];
+    float q1r = sQ[lane + 32];
+    float q2r = sQ[lane + 64];
+    float q3r = sQ[lane + 96];
+
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    const ActT* k_head = K_cache + static_cast<size_t>(kv_h) * max_len * DH;
+    const ActT* v_head = V_cache + static_cast<size_t>(kv_h) * max_len * DH;
+
+    for (int kj = wid; kj <= pos; kj += NWARPS) {
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        if (kj == pos) {
+            k0 = sK_cur[lane];      k1 = sK_cur[lane + 32];
+            k2 = sK_cur[lane + 64]; k3 = sK_cur[lane + 96];
+            v0 = sV_cur[lane];      v1 = sV_cur[lane + 32];
+            v2 = sV_cur[lane + 64]; v3 = sV_cur[lane + 96];
+        } else {
+            const ActT* kr = k_head + static_cast<size_t>(kj) * DH;
+            const ActT* vr = v_head + static_cast<size_t>(kj) * DH;
+            k0 = to_f32(kr[lane]);      k1 = to_f32(kr[lane + 32]);
+            k2 = to_f32(kr[lane + 64]); k3 = to_f32(kr[lane + 96]);
+            v0 = to_f32(vr[lane]);      v1 = to_f32(vr[lane + 32]);
+            v2 = to_f32(vr[lane + 64]); v3 = to_f32(vr[lane + 96]);
+        }
+
+        float dot = q0r * k0 + q1r * k1 + q2r * k2 + q3r * k3;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, off);
+        }
+        float score = dot * attn_scale;
+        float m_new = fmaxf(m_w, score);
+        float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
+        float p = expf(score - m_new);
+        l_w = l_w * alpha + p;
+        o0 = o0 * alpha + p * v0;
+        o1 = o1 * alpha + p * v1;
+        o2 = o2 * alpha + p * v2;
+        o3 = o3 * alpha + p * v3;
+        m_w = m_new;
+    }
+
+    if (lane == 0) {
+        sM[wid] = m_w;
+        sL[wid] = l_w;
+    }
+    sO[wid][lane]      = o0;
+    sO[wid][lane + 32] = o1;
+    sO[wid][lane + 64] = o2;
+    sO[wid][lane + 96] = o3;
+    __syncthreads();
+
+    if (wid == 0) {
+        float m_global = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            if (sM[w] > m_global) m_global = sM[w];
+        }
+        float l_tot = 0.0f;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            if (sL[w] > 0.0f) {
+                float scale = expf(sM[w] - m_global);
+                l_tot += sL[w] * scale;
+                r0 += sO[w][lane]      * scale;
+                r1 += sO[w][lane + 32] * scale;
+                r2 += sO[w][lane + 64] * scale;
+                r3 += sO[w][lane + 96] * scale;
+            }
+        }
+        float inv_l = 1.0f / l_tot;
+        ActT* dst = out + static_cast<size_t>(h) * DH;
+        dst[lane]      = from_f32<ActT>(r0 * inv_l);
+        dst[lane + 32] = from_f32<ActT>(r1 * inv_l);
+        dst[lane + 64] = from_f32<ActT>(r2 * inv_l);
+        dst[lane + 96] = from_f32<ActT>(r3 * inv_l);
+    }
+}
+
 }  // namespace evo2
 }  // namespace vdna

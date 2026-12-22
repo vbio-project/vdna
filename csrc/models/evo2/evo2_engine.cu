@@ -184,21 +184,26 @@ void Evo2DecodeState::release() {
     free_ptr(d_z1);
     free_ptr(d_z2);
 
+    batch_size = 1;
     max_seq_len = 0;
     cur_pos = 0;
+    cur_positions.clear();
 }
 
-void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16) {
-    if (max_len <= 0) {
-        throw std::invalid_argument("Evo2DecodeState::allocate requires max_len > 0");
+void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16, int batch) {
+    if (max_len <= 0 || batch <= 0) {
+        throw std::invalid_argument("Evo2DecodeState::allocate requires max_len > 0 and batch > 0");
     }
-    if (max_seq_len >= max_len && is_bf16 == bf16 && d_x != nullptr) {
+    if (batch_size == batch && max_seq_len >= max_len && is_bf16 == bf16 && d_x != nullptr) {
         cur_pos = 0;
+        cur_positions.assign(batch, 0);
         return;
     }
     release();
+    batch_size = batch;
     max_seq_len = max_len;
     cur_pos = 0;
+    cur_positions.assign(batch, 0);
     is_bf16 = bf16;
 
     int H = cfg.hidden_size;
@@ -208,6 +213,7 @@ void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16) {
     int dh = cfg.head_dim();
     int V = cfg.vocab_size;
     size_t elem = bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    size_t B = static_cast<size_t>(batch);
 
     int L_num = cfg.num_hidden_layers;
     k_cache.assign(L_num, nullptr);
@@ -217,11 +223,11 @@ void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16) {
 
     for (int i = 0; i < L_num; ++i) {
         if (cfg.layer_kinds[i] == LayerKind::Attn) {
-            size_t kv_bytes = static_cast<size_t>(nKV) * max_len * dh * elem;
+            size_t kv_bytes = B * static_cast<size_t>(nKV) * max_len * dh * elem;
             CUDA_CHECK(cudaMalloc(&k_cache[i], kv_bytes));
             CUDA_CHECK(cudaMalloc(&v_cache[i], kv_bytes));
         } else {
-            CUDA_CHECK(cudaMalloc(&short_state[i], static_cast<size_t>(2) * 3 * H * elem));
+            CUDA_CHECK(cudaMalloc(&short_state[i], B * static_cast<size_t>(2) * 3 * H * elem));
             size_t inner_elems = 0;
             if (cfg.layer_kinds[i] == LayerKind::HCS) {
                 inner_elems = static_cast<size_t>(cfg.hcs_filter_length - 1) * H;
@@ -230,23 +236,147 @@ void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16) {
             } else {
                 inner_elems = static_cast<size_t>(H) * cfg.state_size;
             }
-            CUDA_CHECK(cudaMalloc(&inner_state[i], inner_elems * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&inner_state[i], B * inner_elems * sizeof(float)));
         }
     }
 
-    CUDA_CHECK(cudaMalloc(&d_token, sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_logits, static_cast<size_t>(V) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(H) * elem));
-    CUDA_CHECK(cudaMalloc(&d_pre, static_cast<size_t>(H) * elem));
-    CUDA_CHECK(cudaMalloc(&d_m, static_cast<size_t>(H) * elem));
-    CUDA_CHECK(cudaMalloc(&d_post, static_cast<size_t>(H) * elem));
-    CUDA_CHECK(cudaMalloc(&d_z, static_cast<size_t>(3 * H) * elem));
-    CUDA_CHECK(cudaMalloc(&d_g, static_cast<size_t>(H) * elem));
-    CUDA_CHECK(cudaMalloc(&d_qkv, static_cast<size_t>(nH + 2 * nKV) * dh * elem));
-    CUDA_CHECK(cudaMalloc(&d_attn_ctx, static_cast<size_t>(H) * elem));
-    CUDA_CHECK(cudaMalloc(&d_z1, static_cast<size_t>(D_mlp) * elem));
-    CUDA_CHECK(cudaMalloc(&d_z2, static_cast<size_t>(D_mlp) * elem));
+    CUDA_CHECK(cudaMalloc(&d_token, B * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_pos, B * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_logits, B * static_cast<size_t>(V) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_x, B * static_cast<size_t>(H) * elem));
+    CUDA_CHECK(cudaMalloc(&d_pre, B * static_cast<size_t>(H) * elem));
+    CUDA_CHECK(cudaMalloc(&d_m, B * static_cast<size_t>(H) * elem));
+    CUDA_CHECK(cudaMalloc(&d_post, B * static_cast<size_t>(H) * elem));
+    CUDA_CHECK(cudaMalloc(&d_z, B * static_cast<size_t>(3 * H) * elem));
+    CUDA_CHECK(cudaMalloc(&d_g, B * static_cast<size_t>(H) * elem));
+    CUDA_CHECK(cudaMalloc(&d_qkv, B * static_cast<size_t>(nH + 2 * nKV) * dh * elem));
+    CUDA_CHECK(cudaMalloc(&d_attn_ctx, B * static_cast<size_t>(H) * elem));
+    CUDA_CHECK(cudaMalloc(&d_z1, B * static_cast<size_t>(D_mlp) * elem));
+    CUDA_CHECK(cudaMalloc(&d_z2, B * static_cast<size_t>(D_mlp) * elem));
+}
+
+// ============================================================================
+// Evo2PrefixSnapshot (LRU Prefix Cache)
+// ============================================================================
+
+namespace {
+size_t hyena_inner_stride_elems(const Evo2Config& cfg, int layer_idx) {
+    int H = cfg.hidden_size;
+    if (cfg.layer_kinds[layer_idx] == LayerKind::HCS) {
+        return static_cast<size_t>(cfg.hcs_filter_length - 1) * H;
+    } else if (cfg.layer_kinds[layer_idx] == LayerKind::HCM) {
+        return static_cast<size_t>(cfg.hcm_filter_length - 1) * H;
+    }
+    return static_cast<size_t>(H) * cfg.state_size;
+}
+}  // namespace
+
+void Evo2PrefixSnapshot::release() {
+    for (void* p : k_cache) if (p) cudaFree(p);
+    for (void* p : v_cache) if (p) cudaFree(p);
+    for (void* p : short_state) if (p) cudaFree(p);
+    for (float* p : inner_state) if (p) cudaFree(p);
+    k_cache.clear();
+    v_cache.clear();
+    short_state.clear();
+    inner_state.clear();
+    tokens.clear();
+    last_logits.clear();
+    prefix_len = 0;
+}
+
+void Evo2PrefixSnapshot::capture_from(const Evo2DecodeState& state,
+                                      const std::vector<int32_t>& toks,
+                                      const std::vector<float>& logits,
+                                      const Evo2Config& cfg,
+                                      cudaStream_t stream) {
+    release();
+    tokens = toks;
+    prefix_len = static_cast<int>(toks.size());
+    is_bf16 = state.is_bf16;
+    last_logits = logits;
+
+    int H = cfg.hidden_size;
+    int nKV = cfg.num_key_value_heads;
+    int dh = cfg.head_dim();
+    size_t elem = is_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    int L_num = cfg.num_hidden_layers;
+
+    k_cache.assign(L_num, nullptr);
+    v_cache.assign(L_num, nullptr);
+    short_state.assign(L_num, nullptr);
+    inner_state.assign(L_num, nullptr);
+
+    size_t kv_row_bytes = static_cast<size_t>(prefix_len) * dh * elem;
+    size_t kv_src_pitch = static_cast<size_t>(state.max_seq_len) * dh * elem;
+    for (int i = 0; i < L_num; ++i) {
+        if (cfg.layer_kinds[i] == LayerKind::Attn) {
+            size_t kv_bytes = static_cast<size_t>(nKV) * kv_row_bytes;
+            CUDA_CHECK(cudaMalloc(&k_cache[i], kv_bytes));
+            CUDA_CHECK(cudaMalloc(&v_cache[i], kv_bytes));
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                k_cache[i], kv_row_bytes, state.k_cache[i], kv_src_pitch,
+                kv_row_bytes, nKV, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                v_cache[i], kv_row_bytes, state.v_cache[i], kv_src_pitch,
+                kv_row_bytes, nKV, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            size_t ss_bytes = static_cast<size_t>(2) * 3 * H * elem;
+            size_t is_bytes = hyena_inner_stride_elems(cfg, i) * sizeof(float);
+            CUDA_CHECK(cudaMalloc(&short_state[i], ss_bytes));
+            CUDA_CHECK(cudaMalloc(&inner_state[i], is_bytes));
+            CUDA_CHECK(cudaMemcpyAsync(short_state[i], state.short_state[i], ss_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(inner_state[i], state.inner_state[i], is_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void Evo2PrefixSnapshot::restore_to_slot(Evo2DecodeState& state,
+                                         int batch_slot,
+                                         const Evo2Config& cfg,
+                                         cudaStream_t stream) const {
+    if (batch_slot < 0 || batch_slot >= state.batch_size) {
+        throw std::out_of_range("restore_to_slot: batch_slot out of range");
+    }
+    if (prefix_len > state.max_seq_len || is_bf16 != state.is_bf16) {
+        throw std::runtime_error("restore_to_slot: incompatible state allocation");
+    }
+    int H = cfg.hidden_size;
+    int nKV = cfg.num_key_value_heads;
+    int dh = cfg.head_dim();
+    size_t elem = is_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    int L_num = cfg.num_hidden_layers;
+
+    size_t kv_row_bytes = static_cast<size_t>(prefix_len) * dh * elem;
+    size_t kv_dst_pitch = static_cast<size_t>(state.max_seq_len) * dh * elem;
+    size_t kv_slot_bytes = static_cast<size_t>(nKV) * kv_dst_pitch;
+    size_t ss_bytes = static_cast<size_t>(2) * 3 * H * elem;
+
+    for (int i = 0; i < L_num; ++i) {
+        if (cfg.layer_kinds[i] == LayerKind::Attn) {
+            auto* dst_k = static_cast<uint8_t*>(state.k_cache[i]) + static_cast<size_t>(batch_slot) * kv_slot_bytes;
+            auto* dst_v = static_cast<uint8_t*>(state.v_cache[i]) + static_cast<size_t>(batch_slot) * kv_slot_bytes;
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                dst_k, kv_dst_pitch, k_cache[i], kv_row_bytes,
+                kv_row_bytes, nKV, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                dst_v, kv_dst_pitch, v_cache[i], kv_row_bytes,
+                kv_row_bytes, nKV, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            size_t is_elems = hyena_inner_stride_elems(cfg, i);
+            auto* dst_ss = static_cast<uint8_t*>(state.short_state[i]) + static_cast<size_t>(batch_slot) * ss_bytes;
+            float* dst_is = state.inner_state[i] + static_cast<size_t>(batch_slot) * is_elems;
+            CUDA_CHECK(cudaMemcpyAsync(dst_ss, short_state[i], ss_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dst_is, inner_state[i], is_elems * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    state.cur_positions[batch_slot] = prefix_len;
+    if (batch_slot == 0) state.cur_pos = prefix_len;
 }
 
 // ============================================================================
@@ -298,7 +428,9 @@ void Evo2Engine::ensure_fft_plan(int H_chunk, int N_fft) {
 }
 
 void Evo2Engine::release() {
+    prefix_cache_.clear();
     cached_decode_state_.release();
+    cached_batch_state_.release();
     destroy_fft_plan();
     scratch_.release();
     gemm_.release();
@@ -358,17 +490,8 @@ void Evo2Engine::load(const std::string& cudw_path,
         resolved_fp8_ = fp8_mode;
     }
 
-    // Fail fast if a checkpoint requires 20B hybrid-channel surgery emulation that is not yet wired
-    if (resolved_fp8_ == Fp8Mode::Surgery) {
-        for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
-            if (layers_[i].emul_n_cols > 0) {
-                throw std::runtime_error(
-                    "Layer " + std::to_string(i) + " requires hybrid emulated FP8 channels (" +
-                    std::to_string(layers_[i].emul_n_cols) +
-                    " cols); use --fp8-mode native on sm_89+ or --fp8-mode emul");
-            }
-        }
-    }
+    // Hybrid-channel surgery layers (e.g. evo2_20b layer 23) are executed in-place
+    // via GemmContext::linear_fp8_hybrid_cols during Surgery/Dequant modes.
 
     // Pre-reserve enough scratch for largest single-layer FP32 weight dequant (covers 20B/40B Exact capture!)
     size_t H = static_cast<size_t>(cfg_.hidden_size);
@@ -534,6 +657,13 @@ void Evo2Engine::run_hyena_in_proj(int layer_idx,
             gemm_.linear_fp8_static_bf16(pre_norm_out, lp.in_proj_fp8,
                                          lp.in_proj_x_scale, lp.in_proj_w_scale,
                                          z_out, L, N3, H, scratch_);
+        } else if (L == 1) {
+            int warps_per_block = 8;
+            int threads = warps_per_block * 32;
+            int blocks = (N3 + warps_per_block - 1) / warps_per_block;
+            gemv_fp8_static_w8a8_kernel<float><<<blocks, threads, 0, stream_>>>(
+                pre_norm_out, lp.in_proj_fp8,
+                lp.in_proj_x_scale, lp.in_proj_w_scale, z_out, N3, H);
         } else {
             ArenaScope sc(scratch_);
             __nv_bfloat16* x_bf16 = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(L) * H);
@@ -561,6 +691,12 @@ void Evo2Engine::run_hyena_in_proj(int layer_idx,
         } else {
             gemm_.linear_fp8_dequant_f32(pre_norm_out, lp.in_proj_fp8,
                                          lp.in_proj_w_scale, z_out, L, N3, H, scratch_);
+        }
+        if (lp.emul_n_cols > 0 && lp.emul_cols != nullptr &&
+            lp.emul_w_t != nullptr && lp.emul_scales != nullptr) {
+            gemm_.linear_fp8_hybrid_cols<ActT>(
+                pre_norm_out, lp.emul_w_t, lp.emul_scales, lp.emul_cols,
+                z_out, L, N3, lp.emul_n_cols, H);
         }
     }
 }
@@ -818,11 +954,12 @@ void Evo2Engine::run_forward_impl(const std::vector<int32_t>& tokens,
 }
 
 // ============================================================================
-// Phase 2 Single-Token Stateful Decode Step (100% CUDA-Graph & GQA Safe!)
+// Phase 2 Stateful Decode Step (B >= 1, 100% CUDA-Graph & GQA Safe!)
 // ============================================================================
 
 template <typename ActT>
 void Evo2Engine::run_decode_step_kernels(Evo2DecodeState& state) {
+    int B = state.batch_size;
     int H = cfg_.hidden_size;
     int D_mlp = cfg_.intermediate_size;
     int nH = cfg_.num_attention_heads;
@@ -841,94 +978,166 @@ void Evo2Engine::run_decode_step_kernels(Evo2DecodeState& state) {
     auto* z1 = static_cast<ActT*>(state.d_z1);
     auto* z2 = static_cast<ActT*>(state.d_z2);
 
-    embed_lookup_kernel<ActT><<<(H + 255) / 256, 256, 0, stream_>>>(
-        state.d_token, embed_w_, x, 1, H, V);
+    size_t bh = static_cast<size_t>(B) * H;
+    size_t bd = static_cast<size_t>(B) * D_mlp;
+    embed_lookup_kernel<ActT><<<(bh + 255) / 256, 256, 0, stream_>>>(
+        state.d_token, embed_w_, x, B, H, V);
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         const auto& lp = layers_[i];
 
         launch_evo2_rms_norm<ActT>(x, nullptr, lp.pre_norm_w, pre, nullptr,
-                                   1, H, cfg_.rms_norm_eps, stream_);
+                                   B, H, cfg_.rms_norm_eps, stream_);
 
         if (lp.kind == LayerKind::Attn) {
             int qkv_dim = (nH + 2 * nKV) * dh;
             if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-                gemm_.linear_bf16(pre, lp.qkv_w, nullptr, qkv, 1, qkv_dim, H);
+                gemm_.linear_bf16(pre, lp.qkv_w, nullptr, qkv, B, qkv_dim, H);
             } else {
-                gemm_.linear_f32_from_bf16w(pre, lp.qkv_w, nullptr, qkv, 1, qkv_dim, H, scratch_);
+                gemm_.linear_f32_from_bf16w(pre, lp.qkv_w, nullptr, qkv, B, qkv_dim, H, scratch_);
             }
 
             dim3 block(32, 8);
             float scale = 1.0f / std::sqrt(static_cast<float>(dh));
-            attn_decode_d128_kernel<ActT><<<nH, block, 0, stream_>>>(
-                qkv,
-                static_cast<ActT*>(state.k_cache[i]),
-                static_cast<ActT*>(state.v_cache[i]),
-                state.d_pos,
-                attn_ctx,
-                nH, nKV, state.max_seq_len,
-                cfg_.rope_theta, cfg_.rope_scaling_factor, scale);
+            if (B == 1) {
+                attn_decode_d128_kernel<ActT><<<nH, block, 0, stream_>>>(
+                    qkv,
+                    static_cast<ActT*>(state.k_cache[i]),
+                    static_cast<ActT*>(state.v_cache[i]),
+                    state.d_pos,
+                    attn_ctx,
+                    nH, nKV, state.max_seq_len,
+                    cfg_.rope_theta, cfg_.rope_scaling_factor, scale);
+            } else {
+                attn_decode_d128_batch_kernel<ActT><<<dim3(nH, B), block, 0, stream_>>>(
+                    qkv,
+                    static_cast<ActT*>(state.k_cache[i]),
+                    static_cast<ActT*>(state.v_cache[i]),
+                    state.d_pos,
+                    attn_ctx,
+                    B, nH, nKV, state.max_seq_len,
+                    cfg_.rope_theta, cfg_.rope_scaling_factor, scale);
+            }
 
             if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-                gemm_.linear_bf16(attn_ctx, lp.o_w, lp.o_b, m_out, 1, H, H);
+                gemm_.linear_bf16(attn_ctx, lp.o_w, lp.o_b, m_out, B, H, H);
             } else {
-                gemm_.linear_f32_from_bf16w(attn_ctx, lp.o_w, lp.o_b, m_out, 1, H, H, scratch_);
+                gemm_.linear_f32_from_bf16w(attn_ctx, lp.o_w, lp.o_b, m_out, B, H, H, scratch_);
             }
         } else {
-            run_hyena_in_proj<ActT>(i, lp, pre, state.d_token, z, 1);
+            // Graph-safe zero-scratch in_proj for both B == 1 and B > 1 decode.
+            // When embedded Hopper 13-bit surgery tensors (layer-0 token table or 20B layer-23
+            // hybrid emul cols) are present, apply them in Native decode too so our FP32-accum
+            // M=B FP8 GEMV matches cuBLASLt FAST_ACCUM=1 prefill on Hopper-sensitive channels.
+            bool use_table = (lp.token_table != nullptr) &&
+                             (resolved_fp8_ == Fp8Mode::Surgery ||
+                              resolved_fp8_ == Fp8Mode::Native ||
+                              lp.in_proj_fp8 == nullptr);
+            if (use_table) {
+                size_t total = static_cast<size_t>(B) * 3 * H;
+                embed_lookup_kernel<ActT><<<(total + 255) / 256, 256, 0, stream_>>>(
+                    state.d_token, lp.token_table, z, B, 3 * H, cfg_.vocab_size);
+            } else if (lp.in_proj_bf16 != nullptr) {
+                if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+                    gemm_.linear_bf16(pre, lp.in_proj_bf16, nullptr, z, B, 3 * H, H);
+                } else {
+                    gemm_.linear_f32_from_bf16w(pre, lp.in_proj_bf16, nullptr, z, B, 3 * H, H, scratch_);
+                }
+            } else if (resolved_fp8_ == Fp8Mode::Native) {
+                gemm_.linear_fp8_decode_batch<ActT, true>(
+                    pre, lp.in_proj_fp8, lp.in_proj_x_scale, lp.in_proj_w_scale, z, B, 3 * H, H);
+                if (lp.emul_n_cols > 0 && lp.emul_cols != nullptr &&
+                    lp.emul_w_t != nullptr && lp.emul_scales != nullptr) {
+                    gemm_.linear_fp8_hybrid_cols<ActT>(
+                        pre, lp.emul_w_t, lp.emul_scales, lp.emul_cols,
+                        z, B, 3 * H, lp.emul_n_cols, H);
+                }
+            } else if (resolved_fp8_ == Fp8Mode::Emul) {
+                run_hyena_in_proj<ActT>(i, lp, pre, state.d_token, z, B);
+            } else {
+                gemm_.linear_fp8_decode_batch<ActT, false>(
+                    pre, lp.in_proj_fp8, nullptr, lp.in_proj_w_scale, z, B, 3 * H, H);
+                if (lp.emul_n_cols > 0 && lp.emul_cols != nullptr &&
+                    lp.emul_w_t != nullptr && lp.emul_scales != nullptr) {
+                    gemm_.linear_fp8_hybrid_cols<ActT>(
+                        pre, lp.emul_w_t, lp.emul_scales, lp.emul_cols,
+                        z, B, 3 * H, lp.emul_n_cols, H);
+                }
+            }
 
             int blocks = (H + 255) / 256;
-            if (lp.kind == LayerKind::HCS) {
-                hyena_decode_fused_kernel<ActT, 0><<<blocks, 256, 0, stream_>>>(
-                    z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
-                    lp.conv_w, nullptr, nullptr, state.inner_state[i], lp.D,
-                    state.d_pos, g, H, cfg_.state_size);
-            } else if (lp.kind == LayerKind::HCM) {
-                hyena_decode_fused_kernel<ActT, 1><<<blocks, 256, 0, stream_>>>(
-                    z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
-                    lp.conv_w, nullptr, nullptr, state.inner_state[i], lp.D,
-                    state.d_pos, g, H, cfg_.state_size);
+            size_t inner_stride = hyena_inner_stride_elems(cfg_, i);
+            if (B == 1) {
+                if (lp.kind == LayerKind::HCS) {
+                    hyena_decode_fused_kernel<ActT, 0><<<blocks, 256, 0, stream_>>>(
+                        z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
+                        lp.conv_w, nullptr, nullptr, state.inner_state[i], lp.D,
+                        state.d_pos, g, H, cfg_.state_size);
+                } else if (lp.kind == LayerKind::HCM) {
+                    hyena_decode_fused_kernel<ActT, 1><<<blocks, 256, 0, stream_>>>(
+                        z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
+                        lp.conv_w, nullptr, nullptr, state.inner_state[i], lp.D,
+                        state.d_pos, g, H, cfg_.state_size);
+                } else {
+                    hyena_decode_fused_kernel<ActT, 2><<<blocks, 256, 0, stream_>>>(
+                        z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
+                        nullptr, lp.log_poles, lp.residues, state.inner_state[i], lp.D,
+                        state.d_pos, g, H, cfg_.state_size);
+                }
             } else {
-                hyena_decode_fused_kernel<ActT, 2><<<blocks, 256, 0, stream_>>>(
-                    z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
-                    nullptr, lp.log_poles, lp.residues, state.inner_state[i], lp.D,
-                    state.d_pos, g, H, cfg_.state_size);
+                dim3 hgrid(blocks, B);
+                if (lp.kind == LayerKind::HCS) {
+                    hyena_decode_fused_batch_kernel<ActT, 0><<<hgrid, 256, 0, stream_>>>(
+                        z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
+                        lp.conv_w, nullptr, nullptr, state.inner_state[i], lp.D,
+                        state.d_pos, g, B, H, cfg_.state_size, inner_stride);
+                } else if (lp.kind == LayerKind::HCM) {
+                    hyena_decode_fused_batch_kernel<ActT, 1><<<hgrid, 256, 0, stream_>>>(
+                        z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
+                        lp.conv_w, nullptr, nullptr, state.inner_state[i], lp.D,
+                        state.d_pos, g, B, H, cfg_.state_size, inner_stride);
+                } else {
+                    hyena_decode_fused_batch_kernel<ActT, 2><<<hgrid, 256, 0, stream_>>>(
+                        z, lp.short_filter, static_cast<ActT*>(state.short_state[i]),
+                        nullptr, lp.log_poles, lp.residues, state.inner_state[i], lp.D,
+                        state.d_pos, g, B, H, cfg_.state_size, inner_stride);
+                }
             }
 
             if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-                gemm_.linear_bf16(g, lp.out_proj_w, lp.out_proj_b, m_out, 1, H, H);
+                gemm_.linear_bf16(g, lp.out_proj_w, lp.out_proj_b, m_out, B, H, H);
             } else {
-                gemm_.linear_f32_from_bf16w(g, lp.out_proj_w, lp.out_proj_b, m_out, 1, H, H, scratch_);
+                gemm_.linear_f32_from_bf16w(g, lp.out_proj_w, lp.out_proj_b, m_out, B, H, H, scratch_);
             }
         }
 
         launch_evo2_rms_norm<ActT>(m_out, x, lp.post_norm_w, post, x,
-                                   1, H, cfg_.rms_norm_eps, stream_);
+                                   B, H, cfg_.rms_norm_eps, stream_);
 
         if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-            gemm_.linear_bf16(post, lp.mlp_l1, nullptr, z1, 1, D_mlp, H);
-            gemm_.linear_bf16(post, lp.mlp_l2, nullptr, z2, 1, D_mlp, H);
+            gemm_.linear_bf16(post, lp.mlp_l1, nullptr, z1, B, D_mlp, H);
+            gemm_.linear_bf16(post, lp.mlp_l2, nullptr, z2, B, D_mlp, H);
         } else {
-            gemm_.linear_f32_from_bf16w(post, lp.mlp_l1, nullptr, z1, 1, D_mlp, H, scratch_);
-            gemm_.linear_f32_from_bf16w(post, lp.mlp_l2, nullptr, z2, 1, D_mlp, H, scratch_);
+            gemm_.linear_f32_from_bf16w(post, lp.mlp_l1, nullptr, z1, B, D_mlp, H, scratch_);
+            gemm_.linear_f32_from_bf16w(post, lp.mlp_l2, nullptr, z2, B, D_mlp, H, scratch_);
         }
-        evo2_mlp_gate_inplace_kernel<ActT><<<(D_mlp + 255) / 256, 256, 0, stream_>>>(
-            z1, z2, D_mlp, (i == 0));
+        evo2_mlp_gate_inplace_kernel<ActT><<<(bd + 255) / 256, 256, 0, stream_>>>(
+            z1, z2, bd, (i == 0));
 
         if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-            gemm_.linear_bf16(z1, lp.mlp_l3, nullptr, m_out, 1, H, D_mlp);
+            gemm_.linear_bf16(z1, lp.mlp_l3, nullptr, m_out, B, H, D_mlp);
         } else {
-            gemm_.linear_f32_from_bf16w(z1, lp.mlp_l3, nullptr, m_out, 1, H, D_mlp, scratch_);
+            gemm_.linear_f32_from_bf16w(z1, lp.mlp_l3, nullptr, m_out, B, H, D_mlp, scratch_);
         }
-        residual_add_inplace_kernel<ActT><<<(H + 255) / 256, 256, 0, stream_>>>(x, m_out, H);
+        residual_add_inplace_kernel<ActT><<<(bh + 255) / 256, 256, 0, stream_>>>(x, m_out, bh);
     }
 
     launch_evo2_rms_norm<ActT>(x, nullptr, final_norm_w_, post, nullptr,
-                               1, H, cfg_.rms_norm_eps, stream_);
+                               B, H, cfg_.rms_norm_eps, stream_);
     if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-        gemm_.linear_bf16_f32out(post, lm_head_w_, nullptr, state.d_logits, 1, V, H);
+        gemm_.linear_bf16_f32out(post, lm_head_w_, nullptr, state.d_logits, B, V, H);
     } else {
-        gemm_.linear_f32_from_bf16w(post, lm_head_w_, nullptr, state.d_logits, 1, V, H, scratch_);
+        gemm_.linear_f32_from_bf16w(post, lm_head_w_, nullptr, state.d_logits, B, V, H, scratch_);
     }
 }
 
@@ -959,6 +1168,130 @@ void Evo2Engine::prefill_to_state(const std::vector<int32_t>& prompt_tokens,
                                V * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     state.cur_pos = L;
+    if (!state.cur_positions.empty()) state.cur_positions[0] = L;
+}
+
+const Evo2PrefixSnapshot* Evo2Engine::find_prefix_match(const std::vector<int32_t>& tokens,
+                                                        bool& exact_match) {
+    exact_match = false;
+    const bool want_bf16 = (precision_ == PrecisionMode::Fast);
+    auto best_it = prefix_cache_.end();
+    int best_len = 0;
+
+    for (auto it = prefix_cache_.begin(); it != prefix_cache_.end(); ++it) {
+        const auto& snap = *(*it);
+        if (snap.is_bf16 != want_bf16) continue;
+        if (snap.prefix_len <= 0 || snap.prefix_len > static_cast<int>(tokens.size())) continue;
+        if (std::equal(snap.tokens.begin(), snap.tokens.end(), tokens.begin())) {
+            if (snap.prefix_len == static_cast<int>(tokens.size())) {
+                // Exact hit: promote to front (MRU)
+                prefix_cache_.splice(prefix_cache_.begin(), prefix_cache_, it);
+                exact_match = true;
+                return prefix_cache_.front().get();
+            }
+            int suffix_len = static_cast<int>(tokens.size()) - snap.prefix_len;
+            if (suffix_len <= 64 && snap.prefix_len > best_len) {
+                best_len = snap.prefix_len;
+                best_it = it;
+            }
+        }
+    }
+    if (best_it != prefix_cache_.end()) {
+        prefix_cache_.splice(prefix_cache_.begin(), prefix_cache_, best_it);
+        return prefix_cache_.front().get();
+    }
+    return nullptr;
+}
+
+void Evo2Engine::store_prefix_snapshot(const Evo2DecodeState& state,
+                                       const std::vector<int32_t>& tokens,
+                                       const std::vector<float>& last_logits) {
+    if (tokens.empty()) return;
+    // Avoid duplicating an identical prefix
+    for (auto it = prefix_cache_.begin(); it != prefix_cache_.end(); ++it) {
+        if ((*it)->is_bf16 == state.is_bf16 && (*it)->tokens == tokens) {
+            prefix_cache_.splice(prefix_cache_.begin(), prefix_cache_, it);
+            return;
+        }
+    }
+    auto snap = std::make_unique<Evo2PrefixSnapshot>();
+    snap->capture_from(state, tokens, last_logits, cfg_, stream_);
+    prefix_cache_.push_front(std::move(snap));
+    while (prefix_cache_.size() > kMaxPrefixCacheEntries) {
+        prefix_cache_.pop_back();
+    }
+}
+
+void Evo2Engine::decode_step_batch(const std::vector<int32_t>& token_ids,
+                                   Evo2DecodeState& state,
+                                   std::vector<float>& out_logits,
+                                   bool use_cuda_graph) {
+    if (!loaded_) throw std::runtime_error("Evo2Engine not loaded");
+    int B = state.batch_size;
+    if (static_cast<int>(token_ids.size()) != B) {
+        throw std::invalid_argument("decode_step_batch: token_ids.size() != state.batch_size");
+    }
+    for (int b = 0; b < B; ++b) {
+        if (state.cur_positions[b] >= state.max_seq_len) {
+            throw std::runtime_error("decode_step_batch exceeded state.max_seq_len");
+        }
+    }
+    int V = cfg_.vocab_size;
+
+    CUDA_CHECK(cudaMemcpyAsync(state.d_token, token_ids.data(),
+                               static_cast<size_t>(B) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(state.d_pos, state.cur_positions.data(),
+                               static_cast<size_t>(B) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+
+    if (use_cuda_graph) {
+        if (state.decode_graph_exec != nullptr &&
+            state.graph_scratch_epoch != scratch_.mapping_epoch()) {
+            state.invalidate_graph();
+        }
+        if (state.decode_graph_exec == nullptr) {
+            size_t H = static_cast<size_t>(cfg_.hidden_size);
+            size_t D_mlp = static_cast<size_t>(cfg_.intermediate_size);
+            size_t need_bytes = (precision_ == PrecisionMode::Exact)
+                                    ? (std::max(3 * H * H, D_mlp * H) * sizeof(float) + (64ULL << 20))
+                                    : (32ULL << 20);
+            scratch_.reserve(need_bytes);
+            size_t cap_mapped = scratch_.mapped_bytes();
+
+            cudaGraph_t graph = nullptr;
+            {
+                StreamCaptureGuard cap(stream_, &scratch_);
+                if (precision_ == PrecisionMode::Fast) {
+                    run_decode_step_kernels<__nv_bfloat16>(state);
+                } else {
+                    run_decode_step_kernels<float>(state);
+                }
+                cap.end(&graph);
+            }
+            CUDA_CHECK(cudaGraphInstantiate(&state.decode_graph_exec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            state.graph_scratch_epoch = scratch_.mapping_epoch();
+            state.graph_scratch_bytes = cap_mapped;
+        }
+        scratch_.reserve(state.graph_scratch_bytes);
+        CUDA_CHECK(cudaGraphLaunch(state.decode_graph_exec, stream_));
+    } else {
+        if (precision_ == PrecisionMode::Fast) {
+            run_decode_step_kernels<__nv_bfloat16>(state);
+        } else {
+            run_decode_step_kernels<float>(state);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    out_logits.resize(static_cast<size_t>(B) * V);
+    CUDA_CHECK(cudaMemcpyAsync(out_logits.data(), state.d_logits,
+                               static_cast<size_t>(B) * V * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (int b = 0; b < B; ++b) ++state.cur_positions[b];
+    state.cur_pos = state.cur_positions[0];
 }
 
 void Evo2Engine::decode_step(int32_t token_id,
@@ -977,7 +1310,8 @@ void Evo2Engine::decode_step(int32_t token_id,
     CUDA_CHECK(cudaMemcpyAsync(state.d_pos, &pos, sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_));
 
-    bool allow_graph = use_cuda_graph && (resolved_fp8_ != Fp8Mode::Native);
+    // M=1 native FP8 uses zero-scratch fused W8A8 GEMV, so CUDA Graph capture works across all FP8 modes
+    bool allow_graph = use_cuda_graph;
 
     if (allow_graph) {
         // C1: Invalidate cached graph if VMM arena epoch changed (e.g. after trim_arena())
@@ -1040,17 +1374,35 @@ GenerateResult Evo2Engine::generate(const std::string& prompt, const SampleConfi
     }
     int max_len = static_cast<int>(prompt_tokens.size()) + sc.n_tokens;
 
-    cached_decode_state_.allocate(cfg_, max_len, precision_ == PrecisionMode::Fast);
+    cached_decode_state_.allocate(cfg_, max_len, precision_ == PrecisionMode::Fast, 1);
     Evo2DecodeState& state = cached_decode_state_;
 
     std::mt19937_64 rng(sc.seed);
     std::vector<float> logits;
 
+    GenerateResult res;
     auto tp0 = std::chrono::steady_clock::now();
-    prefill_to_state(prompt_tokens, state, logits);
+    bool exact_hit = false;
+    const Evo2PrefixSnapshot* hit = find_prefix_match(prompt_tokens, exact_hit);
+    if (hit != nullptr) {
+        hit->restore_to_slot(state, 0, cfg_, stream_);
+        logits = hit->last_logits;
+        res.prefix_cache_hit = true;
+        res.cached_prefix_tokens = hit->prefix_len;
+        if (!exact_hit) {
+            for (size_t idx = static_cast<size_t>(hit->prefix_len); idx < prompt_tokens.size(); ++idx) {
+                decode_step(prompt_tokens[idx], state, logits, sc.use_cuda_graph);
+            }
+            store_prefix_snapshot(state, prompt_tokens, logits);
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
+    } else {
+        prefill_to_state(prompt_tokens, state, logits);
+        store_prefix_snapshot(state, prompt_tokens, logits);
+    }
     auto tp1 = std::chrono::steady_clock::now();
 
-    GenerateResult res;
     res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
     res.generated_tokens.reserve(sc.n_tokens);
 
@@ -1074,6 +1426,126 @@ GenerateResult Evo2Engine::generate(const std::string& prompt, const SampleConfi
                                  : 0.0;
     res.graph_used = (state.decode_graph_exec != nullptr);
     return res;
+}
+
+BatchGenerateResult Evo2Engine::generate_batch(const std::vector<std::string>& prompts,
+                                               const SampleConfig& sc) {
+    if (!loaded_) throw std::runtime_error("Evo2Engine not loaded");
+    if (prompts.empty()) throw std::invalid_argument("generate_batch requires non-empty prompts");
+    if (sc.n_tokens < 0) throw std::invalid_argument("generate_batch requires n_tokens >= 0");
+
+    int B = static_cast<int>(prompts.size());
+    if (B == 1) {
+        BatchGenerateResult br;
+        auto single = generate(prompts[0], sc);
+        br.prefill_ms = single.prefill_ms;
+        br.decode_ms = single.decode_ms;
+        br.aggregate_tok_per_sec = single.decode_tok_per_sec;
+        br.graph_used = single.graph_used;
+        br.prefix_cache_hits = single.prefix_cache_hit ? 1 : 0;
+        br.items.push_back(std::move(single));
+        return br;
+    }
+
+    std::vector<std::vector<int32_t>> all_toks(B);
+    int max_prompt_len = 0;
+    for (int b = 0; b < B; ++b) {
+        all_toks[b] = tokenize(prompts[b], false);
+        if (all_toks[b].empty()) {
+            throw std::runtime_error("generate_batch requires all prompts to be non-empty");
+        }
+        max_prompt_len = std::max(max_prompt_len, static_cast<int>(all_toks[b].size()));
+    }
+    int max_len = max_prompt_len + sc.n_tokens;
+    int V = cfg_.vocab_size;
+
+    BatchGenerateResult br;
+    br.items.resize(B);
+    if (sc.n_tokens == 0) return br;
+
+    bool bf16 = (precision_ == PrecisionMode::Fast);
+    cached_batch_state_.allocate(cfg_, max_len, bf16, B);
+    cached_decode_state_.allocate(cfg_, max_prompt_len + 1, bf16, 1);
+
+    std::vector<std::vector<float>> slot_logits(B);
+    auto tp0 = std::chrono::steady_clock::now();
+    for (int b = 0; b < B; ++b) {
+        bool exact_hit = false;
+        const Evo2PrefixSnapshot* hit = find_prefix_match(all_toks[b], exact_hit);
+        if (hit != nullptr && exact_hit) {
+            hit->restore_to_slot(cached_batch_state_, b, cfg_, stream_);
+            slot_logits[b] = hit->last_logits;
+            br.items[b].prefix_cache_hit = true;
+            br.items[b].cached_prefix_tokens = hit->prefix_len;
+            ++br.prefix_cache_hits;
+        } else if (hit != nullptr) {
+            hit->restore_to_slot(cached_decode_state_, 0, cfg_, stream_);
+            std::vector<float> l = hit->last_logits;
+            for (size_t idx = static_cast<size_t>(hit->prefix_len); idx < all_toks[b].size(); ++idx) {
+                decode_step(all_toks[b][idx], cached_decode_state_, l, sc.use_cuda_graph);
+            }
+            store_prefix_snapshot(cached_decode_state_, all_toks[b], l);
+            prefix_cache_.front()->restore_to_slot(cached_batch_state_, b, cfg_, stream_);
+            slot_logits[b] = std::move(l);
+            br.items[b].prefix_cache_hit = true;
+            br.items[b].cached_prefix_tokens = hit->prefix_len;
+            ++br.prefix_cache_hits;
+        } else {
+            std::vector<float> l;
+            prefill_to_state(all_toks[b], cached_decode_state_, l);
+            store_prefix_snapshot(cached_decode_state_, all_toks[b], l);
+            prefix_cache_.front()->restore_to_slot(cached_batch_state_, b, cfg_, stream_);
+            slot_logits[b] = std::move(l);
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    auto tp1 = std::chrono::steady_clock::now();
+    br.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    std::vector<std::mt19937_64> rngs;
+    rngs.reserve(B);
+    for (int b = 0; b < B; ++b) {
+        rngs.emplace_back(sc.seed + static_cast<uint64_t>(b));
+        br.items[b].generated_tokens.reserve(sc.n_tokens);
+    }
+
+    std::vector<double> sum_lp(B, 0.0);
+    std::vector<int32_t> step_tokens(B, 0);
+    std::vector<float> flat_logits;
+
+    auto td0 = std::chrono::steady_clock::now();
+    for (int step = 0; step < sc.n_tokens; ++step) {
+        for (int b = 0; b < B; ++b) {
+            auto [tok, lp] = sample_from_logits(slot_logits[b], sc, rngs[b]);
+            br.items[b].generated_tokens.push_back(tok);
+            sum_lp[b] += lp;
+            step_tokens[b] = tok;
+        }
+        if (step + 1 < sc.n_tokens) {
+            decode_step_batch(step_tokens, cached_batch_state_, flat_logits, sc.use_cuda_graph);
+            for (int b = 0; b < B; ++b) {
+                slot_logits[b].assign(
+                    flat_logits.begin() + static_cast<size_t>(b) * V,
+                    flat_logits.begin() + static_cast<size_t>(b + 1) * V);
+            }
+        }
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    br.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    br.graph_used = (cached_batch_state_.decode_graph_exec != nullptr);
+    br.aggregate_tok_per_sec = (br.decode_ms > 0.0 && sc.n_tokens > 1)
+                                   ? (static_cast<double>(B) * (sc.n_tokens - 1) / (br.decode_ms * 1e-3))
+                                   : 0.0;
+
+    for (int b = 0; b < B; ++b) {
+        br.items[b].generated_seq = detokenize(br.items[b].generated_tokens);
+        br.items[b].mean_logprob = sum_lp[b] / static_cast<double>(sc.n_tokens);
+        br.items[b].prefill_ms = br.prefill_ms / B;
+        br.items[b].decode_ms = br.decode_ms;
+        br.items[b].decode_tok_per_sec = br.aggregate_tok_per_sec / B;
+        br.items[b].graph_used = br.graph_used;
+    }
+    return br;
 }
 
 DecodeParityReport Evo2Engine::verify_prefill_vs_decode(const std::vector<int32_t>& tokens,
