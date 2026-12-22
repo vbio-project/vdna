@@ -19,6 +19,9 @@ See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the ful
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
+
+# Run native CUDA kernel unit tests
+./build/vdna-test-kernels
 ```
 
 ## Quick Start
