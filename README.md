@@ -67,4 +67,4 @@ vdna-serve --weights weights/enformer.cudw --gpus auto --host 127.0.0.1 --port 8
 vdna-batch predict --weights weights/borzoi_rep0.cudw --fasta regions.fa --gpus auto --out preds.jsonl
 ```
 
-See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full design specification.
+See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full design specification and [docs/VERIFICATION_AND_BENCHMARK_PROTOCOL.md](docs/VERIFICATION_AND_BENCHMARK_PROTOCOL.md) for the pre-release parity, hardening, and paired GPU benchmark protocol.
