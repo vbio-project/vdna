@@ -106,6 +106,9 @@ class VDnaLocalWorker:
     def trim(self, keep_mb: int = 0, *, clear_prefix_cache: bool = False) -> dict[str, Any]:
         return self.request("trim", keep_mb=keep_mb, clear_prefix_cache=clear_prefix_cache)
 
+    def embed(self, seq: str, *, pooling: str = "mean") -> dict[str, Any]:
+        return self.request("embed", seq=seq, pooling=pooling)
+
     def score(
         self,
         seq: str,
@@ -233,6 +236,9 @@ class VDnaClient:
 
     def stats(self) -> dict[str, Any]:
         return self._call("GET", "/v1/stats")
+
+    def embed(self, seq: str, *, pooling: str = "mean") -> dict[str, Any]:
+        return self._call("POST", "/v1/embed", {"seq": seq, "pooling": pooling})
 
     def score(self, seq: str, *, prepend_bos: bool = False, reverse_complement: bool = False) -> dict[str, Any]:
         return self._call(

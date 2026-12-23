@@ -1,4 +1,6 @@
 #include "models/evo2/evo2_engine.cuh"
+#include "models/dnabert2/dnabert2_engine.cuh"
+#include "common/model_registry.hpp"
 #include "common/serve_ipc.hpp"
 
 #include <cmath>
@@ -264,6 +266,89 @@ int run_serve_loop(vdna::evo2::Evo2Engine& engine) {
     return 0;
 }
 
+int run_dnabert2_serve_loop(vdna::dnabert2::DnaBert2Engine& engine) {
+    using namespace vdna::serve;
+    auto st = engine.arena_stats();
+    std::ostringstream extra;
+    extra << "\"model_type\":\"dnabert2\""
+          << ",\"sm\":" << engine.device_sm()
+          << ",\"weights_mb\":" << fmt_double(engine.weights().total_bytes() / (1024.0 * 1024.0), 2);
+    emit_ready_banner(engine.config().source_name,
+                      st.vmm_active, st.physical_mapped_bytes / (1024.0 * 1024.0), extra.str());
+
+    std::string line;
+    bool overflow = false;
+    while (read_json_line(std::cin, line, overflow)) {
+        if (overflow) {
+            emit_error_reply("", "Request line exceeds 64 MiB limit");
+            continue;
+        }
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            auto req = parse_json(line);
+            req_id = req.get_id_string("id");
+            std::string op = req.get_string("op", "");
+            if (op == "quit" || op == "shutdown") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"event\":\"shutdown\"}";
+                emit_json_line(oss.str());
+                return 0;
+            } else if (op == "ping") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"pong\":true}";
+                emit_json_line(oss.str());
+            } else if (op == "stats") {
+                auto a = engine.arena_stats();
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"model_type\":\"dnabert2\""
+                    << ",\"vmm_active\":" << (a.vmm_active ? "true" : "false")
+                    << ",\"vmm_mapped_mb\":" << fmt_double(a.physical_mapped_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"vmm_peak_mb\":" << fmt_double(a.peak_used_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2) << "}";
+                emit_json_line(oss.str());
+            } else if (op == "trim") {
+                int64_t keep_mb_raw = req.get_int64("keep_mb", 0);
+                if (keep_mb_raw < 0 || keep_mb_raw > (1LL << 30)) {
+                    throw std::runtime_error("keep_mb out of valid range");
+                }
+                size_t reclaimed = engine.trim_arena(static_cast<size_t>(keep_mb_raw) << 20);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2) << "}";
+                emit_json_line(oss.str());
+            } else if (op == "embed") {
+                std::string seq = req.get_string("seq");
+                std::string pooling = req.get_string("pooling", "mean");
+                auto r = engine.embed_sequence(seq, {}, false);
+                const auto& vec = (pooling == "cls") ? r.cls_embedding : r.mean_embedding;
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"num_tokens\":" << r.L
+                    << ",\"hidden_size\":" << r.H
+                    << ",\"pooling\":" << json_escape(pooling)
+                    << ",\"elapsed_ms\":" << fmt_double(r.elapsed_ms, 3)
+                    << ",\"embedding\":[";
+                for (size_t i = 0; i < vec.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << fmt_double(vec[i], 6);
+                }
+                oss << "]}";
+                emit_json_line(oss.str());
+            } else {
+                emit_error_reply(req_id, "Unknown op for dnabert2: " + op);
+            }
+        } catch (const std::exception& e) {
+            emit_error_reply(req_id, e.what());
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -341,6 +426,22 @@ int main(int argc, char** argv) {
             if (weights_path.empty()) throw std::runtime_error("--weights is required");
             vdna::WeightSlab slab;
             slab.inspect_header(weights_path);
+            auto fam = vdna::detect_model_family(slab.meta_json());
+            if (fam == vdna::ModelFamily::DnaBert2) {
+                auto cfg = vdna::dnabert2::DnaBert2Config::from_json(slab.meta_json());
+                std::printf("CUDW v%u: %s\n", slab.version(), weights_path.c_str());
+                std::printf("  model_type      : %s\n", cfg.model_type.c_str());
+                std::printf("  source_name     : %s\n", cfg.source_name.c_str());
+                std::printf("  tensors         : %zu\n", slab.num_tensors());
+                std::printf("  slab_size_mb    : %.2f MiB\n", slab.total_bytes() / (1024.0 * 1024.0));
+                std::printf("  hidden_size     : %d\n", cfg.hidden_size);
+                std::printf("  num_layers      : %d (heads=%d, head_dim=%d, mlp=%d)\n",
+                            cfg.num_hidden_layers, cfg.num_attention_heads, cfg.head_dim(),
+                            cfg.intermediate_size);
+                std::printf("  vocab_size      : %d (bpe_merges=%zu)\n",
+                            cfg.vocab_size, cfg.merge_ranks.size());
+                return 0;
+            }
             auto cfg = vdna::evo2::Evo2Config::from_json(slab.meta_json());
             std::printf("CUDW v%u: %s\n", slab.version(), weights_path.c_str());
             std::printf("  model_type      : %s\n", cfg.model_type.c_str());
@@ -426,6 +527,47 @@ int main(int argc, char** argv) {
             if (weights_path.empty() || seq.empty()) {
                 throw std::runtime_error("embed requires --weights and --seq");
             }
+            vdna::WeightSlab probe;
+            probe.inspect_header(weights_path);
+            auto fam = vdna::detect_model_family(probe.meta_json());
+            if (fam == vdna::ModelFamily::DnaBert2) {
+                vdna::dnabert2::DnaBert2Engine engine;
+                auto pmode = (precision == vdna::evo2::PrecisionMode::Fast)
+                                 ? vdna::dnabert2::PrecisionMode::Fast
+                                 : vdna::dnabert2::PrecisionMode::Exact;
+                engine.load(weights_path, pmode);
+                auto res = engine.embed_sequence(seq, layers, want_logits);
+                double tps = (res.elapsed_ms > 0.0) ? (res.L / (res.elapsed_ms * 1e-3)) : 0.0;
+                std::printf("vdna embed [dnabert2] | %s (sm_%d) | mode=%s | bp=%zu -> L=%d tok | Time=%.2f ms (%.1f tok/s)\n",
+                            vdna::get_device_name().c_str(), engine.device_sm(),
+                            pmode == vdna::dnabert2::PrecisionMode::Fast ? "fast" : "exact",
+                            seq.size(), res.L, res.elapsed_ms, tps);
+                for (const auto& name : layers) {
+                    auto it = res.layers.find(name);
+                    if (it == res.layers.end()) {
+                        throw std::runtime_error("Requested layer was not captured: " + name);
+                    }
+                    const auto& cap = it->second;
+                    double l2 = 0.0;
+                    for (float v : cap.data_f32) l2 += static_cast<double>(v) * v;
+                    std::printf("  %s: shape=(%d, %d) norm=%.6e\n",
+                                name.c_str(), cap.rows, cap.cols, std::sqrt(l2));
+                    if (!out_dir.empty()) {
+                        std::string safe = name;
+                        for (char& c : safe) if (c == '/') c = '_';
+                        write_f32_bin(out_dir + "/" + safe + ".f32", cap.data_f32);
+                    }
+                }
+                if (want_logits && !out_dir.empty()) {
+                    write_f32_bin(out_dir + "/logits.f32", res.mlm_logits_f32);
+                }
+                if (!out_dir.empty()) {
+                    write_f32_bin(out_dir + "/mean_embedding.f32", res.mean_embedding);
+                    write_f32_bin(out_dir + "/cls_embedding.f32", res.cls_embedding);
+                }
+                return 0;
+            }
+
             vdna::evo2::Evo2Engine engine;
             engine.load(weights_path, precision, fp8_mode);
             auto tokens = vdna::evo2::Evo2Engine::tokenize(seq, prepend_bos);
@@ -527,6 +669,17 @@ int main(int argc, char** argv) {
 
         if (cmd == "serve") {
             if (weights_path.empty()) throw std::runtime_error("--weights is required");
+            vdna::WeightSlab probe;
+            probe.inspect_header(weights_path);
+            auto fam = vdna::detect_model_family(probe.meta_json());
+            if (fam == vdna::ModelFamily::DnaBert2) {
+                vdna::dnabert2::DnaBert2Engine engine;
+                auto pmode = (precision == vdna::evo2::PrecisionMode::Fast)
+                                 ? vdna::dnabert2::PrecisionMode::Fast
+                                 : vdna::dnabert2::PrecisionMode::Exact;
+                engine.load(weights_path, pmode);
+                return run_dnabert2_serve_loop(engine);
+            }
             vdna::evo2::Evo2Engine engine;
             engine.load(weights_path, precision, fp8_mode);
             return run_serve_loop(engine);

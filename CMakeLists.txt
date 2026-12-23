@@ -47,10 +47,18 @@ target_include_directories(vdna_evo2 PUBLIC
 )
 target_link_libraries(vdna_evo2 PUBLIC vdna_common)
 
+add_library(vdna_dnabert2 STATIC
+  csrc/models/dnabert2/dnabert2_engine.cu
+)
+target_include_directories(vdna_dnabert2 PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/csrc/models/dnabert2"
+)
+target_link_libraries(vdna_dnabert2 PUBLIC vdna_common)
+
 add_executable(vdna
   csrc/main.cu
 )
-target_link_libraries(vdna PRIVATE vdna_evo2)
+target_link_libraries(vdna PRIVATE vdna_evo2 vdna_dnabert2)
 
 add_executable(vdna-test-kernels
   csrc/tests/test_evo2_kernels.cu

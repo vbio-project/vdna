@@ -66,7 +66,14 @@ def make_handler(worker: Any, api_key: str | None = None):
                 return
             try:
                 body = self._read_json()
-                if self.path == "/v1/score":
+                if self.path == "/v1/embed":
+                    seq = body.get("seq")
+                    if not isinstance(seq, str) or not seq:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "seq must be a non-empty string"})
+                        return
+                    res = worker.embed(seq, pooling=str(body.get("pooling", "mean")))
+                    self._send_json(HTTPStatus.OK, res)
+                elif self.path == "/v1/score":
                     seq = body.get("seq")
                     if not isinstance(seq, str) or len(seq) < 2:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "seq must be a string of length >= 2"})

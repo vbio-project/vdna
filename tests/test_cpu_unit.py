@@ -123,6 +123,9 @@ class _MockWorker:
     def stats(self):
         return {"ok": True, "vmm_active": True, "vmm_mapped_mb": 128.0}
 
+    def embed(self, seq: str, pooling: str = "mean"):
+        return {"ok": True, "num_tokens": 5, "hidden_size": 4, "pooling": pooling, "embedding": [0.1, 0.2, 0.3, 0.4]}
+
     def score(self, seq: str, prepend_bos: bool = False, reverse_complement: bool = False):
         return {
             "ok": True,
@@ -164,6 +167,8 @@ def test_http_server_and_client() -> None:
         assert cli.stats()["vmm_active"] is True
         sc = cli.score("ACGTACGT", prepend_bos=True, reverse_complement=True)
         assert sc["mean_nll"] == 0.42 and sc["num_tokens"] == 9 and sc["rc"] is True
+        emb = cli.embed("ACGTACGT", pooling="mean")
+        assert emb["ok"] is True and emb["hidden_size"] == 4 and len(emb["embedding"]) == 4
         gen = cli.generate("ACGT", n_tokens=16)
         assert len(gen["sequence"]) == 16 and gen["graph_used"] is True
         gb = cli.generate_batch(["ACGT", "ACGT", "TGCA"], n_tokens=16)
