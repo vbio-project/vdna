@@ -13,8 +13,8 @@ enum class ModelFamily : uint8_t {
     Unknown = 0,
     StripedHyena2 = 1,  // Evo 2 (1B, 7B, 20B, 40B) — implemented & verified
     DnaBert2 = 2,       // DNABERT-2 (BPE + ALiBi + GEGLU bidirectional encoder) — implemented & verified
-    Enformer = 3,       // Enformer (196 kb Conv1D + AttnPool + RelPos Transformer) — implemented
-    Borzoi = 4,         // Borzoi (524 kb U-Net Conv1D + RelPos Transformer) — scaffolded
+    Enformer = 3,       // Enformer (196 kb Conv1D + AttnPool + RelPos Transformer) — implemented & verified
+    Borzoi = 4,         // Borzoi (524 kb U-Net Conv1D + RelPos Transformer) — implemented
 };
 
 inline const char* model_family_name(ModelFamily f) {

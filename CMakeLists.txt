@@ -63,10 +63,18 @@ target_include_directories(vdna_enformer PUBLIC
 )
 target_link_libraries(vdna_enformer PUBLIC vdna_common)
 
+add_library(vdna_borzoi STATIC
+  csrc/models/borzoi/borzoi_engine.cu
+)
+target_include_directories(vdna_borzoi PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/csrc/models/borzoi"
+)
+target_link_libraries(vdna_borzoi PUBLIC vdna_common)
+
 add_executable(vdna
   csrc/main.cu
 )
-target_link_libraries(vdna PRIVATE vdna_evo2 vdna_dnabert2 vdna_enformer)
+target_link_libraries(vdna PRIVATE vdna_evo2 vdna_dnabert2 vdna_enformer vdna_borzoi)
 
 add_executable(vdna-test-kernels
   csrc/tests/test_evo2_kernels.cu

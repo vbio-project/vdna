@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import pack_borzoi  # noqa: E402
 import pack_enformer  # noqa: E402
 import pack_evo2  # noqa: E402
 from vdna.client import VDnaClient  # noqa: E402
@@ -199,6 +200,83 @@ def test_enformer_pack_and_native_info(tmp_path: Path) -> None:
     out = subprocess.check_output([str(vdna_bin), "info", "--weights", str(cudw)], text=True)
     assert "model_type      : enformer" in out
     assert "human=5, mouse=3" in out
+
+
+def test_borzoi_pack_and_native_info(tmp_path: Path) -> None:
+    src = tmp_path / "tiny_borzoi"
+    src.mkdir(parents=True)
+    dim, depth, heads, d_qk, d_v, final_c = 16, 1, 2, 4, 8, 24
+    chans = [8, 8, 8, 12, 12, 16]
+    cfg = {
+        "model_type": "borzoi",
+        "_name_or_path": "tiny-borzoi",
+        "dim": dim,
+        "depth": depth,
+        "heads": heads,
+        "attn_dim_key": d_qk,
+        "attn_dim_value": d_v,
+        "bins_to_return": 4,
+        "return_center_bins_only": True,
+        "enable_mouse_head": False,
+    }
+    (src / "config.json").write_text(json.dumps(cfg))
+
+    def add_cb(sd: dict, p: str, ci: int, co: int, k: int) -> None:
+        sd[f"{p}.norm.weight"] = torch.ones(ci)
+        sd[f"{p}.norm.bias"] = torch.zeros(ci)
+        sd[f"{p}.norm.running_mean"] = torch.zeros(ci)
+        sd[f"{p}.norm.running_var"] = torch.ones(ci)
+        sd[f"{p}.norm.num_batches_tracked"] = torch.tensor(0)
+        sd[f"{p}.conv_layer.weight"] = torch.randn(co, ci, k)
+        sd[f"{p}.conv_layer.bias"] = torch.zeros(co)
+
+    sd: dict[str, torch.Tensor] = {}
+    sd["conv_dna.conv_layer.weight"] = torch.randn(chans[0], 4, 15)
+    sd["conv_dna.conv_layer.bias"] = torch.zeros(chans[0])
+    for i in range(5):
+        add_cb(sd, f"res_tower.{2 * i}", chans[i], chans[i + 1], 5)
+    add_cb(sd, "unet1.1", chans[5], dim, 5)
+    for l in range(depth):
+        p = f"transformer.{l}."
+        sd[f"{p}0.fn.0.weight"] = torch.ones(dim)
+        sd[f"{p}0.fn.0.bias"] = torch.zeros(dim)
+        sd[f"{p}0.fn.1.to_q.weight"] = torch.randn(heads * d_qk, dim)
+        sd[f"{p}0.fn.1.to_k.weight"] = torch.randn(heads * d_qk, dim)
+        sd[f"{p}0.fn.1.to_v.weight"] = torch.randn(heads * d_v, dim)
+        sd[f"{p}0.fn.1.to_out.weight"] = torch.randn(dim, heads * d_v)
+        sd[f"{p}0.fn.1.to_out.bias"] = torch.zeros(dim)
+        sd[f"{p}0.fn.1.to_rel_k.weight"] = torch.randn(heads * d_qk, 32)
+        sd[f"{p}0.fn.1.rel_content_bias"] = torch.zeros(1, heads, 1, d_qk)
+        sd[f"{p}0.fn.1.rel_pos_bias"] = torch.zeros(1, heads, 1, d_qk)
+        sd[f"{p}1.fn.0.weight"] = torch.ones(dim)
+        sd[f"{p}1.fn.0.bias"] = torch.zeros(dim)
+        sd[f"{p}1.fn.1.weight"] = torch.randn(2 * dim, dim)
+        sd[f"{p}1.fn.1.bias"] = torch.zeros(2 * dim)
+        sd[f"{p}1.fn.4.weight"] = torch.randn(dim, 2 * dim)
+        sd[f"{p}1.fn.4.bias"] = torch.zeros(dim)
+    add_cb(sd, "horizontal_conv0", chans[5], dim, 1)
+    add_cb(sd, "horizontal_conv1", dim, dim, 1)
+    add_cb(sd, "upsampling_unet1.0", dim, dim, 1)
+    add_cb(sd, "upsampling_unet0.0", dim, dim, 1)
+    for sname in ("separable1", "separable0"):
+        sd[f"{sname}.conv_layer.0.weight"] = torch.randn(dim, 1, 3)
+        sd[f"{sname}.conv_layer.1.weight"] = torch.randn(dim, dim, 1)
+        sd[f"{sname}.conv_layer.1.bias"] = torch.zeros(dim)
+    add_cb(sd, "final_joined_convs.0", dim, final_c, 1)
+    sd["human_head.weight"] = torch.randn(7, final_c, 1)
+    sd["human_head.bias"] = torch.zeros(7)
+    save_file(sd, str(src / "model.safetensors"))
+
+    cudw = tmp_path / "tiny_borzoi.cudw"
+    pack_borzoi.pack_borzoi_dir(src, cudw)
+    assert cudw.exists() and cudw.stat().st_size > 0
+
+    vdna_bin = ROOT / "build" / "vdna"
+    if not vdna_bin.exists():
+        pytest.skip("native vdna binary not built")
+    out = subprocess.check_output([str(vdna_bin), "info", "--weights", str(cudw)], text=True)
+    assert "model_type      : borzoi" in out
+    assert "human=7, mouse=0" in out
 
 
 class _MockWorker:
