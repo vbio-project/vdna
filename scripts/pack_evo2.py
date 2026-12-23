@@ -8,7 +8,7 @@ Supports:
      directly alongside the native FP8 E4M3 weights so ONE .cudw file runs natively on both
      sm_89+ (L40S/H200/Blackwell) and sm_80 (A100).
   2. Automatic HuggingFace Hub download (`--hf-repo gbrixi/evo2_1b_base_vllm`), respecting
-     `HF_HOME` so caches stay out of `/ihome`.
+     `HF_HOME` so caches stay in your chosen scratch/work directory.
   3. Optional on-the-fly layer-0 token table computation (`--compute-token-table`) if no
      surgery sidecar is present.
 
