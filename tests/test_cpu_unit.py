@@ -109,9 +109,9 @@ def test_cudw_v2_pack_and_native_info(tmp_path: Path) -> None:
     if not vdna_bin.exists():
         pytest.skip("native vdna binary not built")
     env = os.environ.copy()
-    cuda_lib = "/software/rhel9/spack/install/linux-rhel9-x86_64/none-none/cuda-12.9.0-qsfoixyenmkce5ozwsc2pqkmzr2jbmu6/lib64"
-    if os.path.isdir(cuda_lib):
-        env["LD_LIBRARY_PATH"] = f"{cuda_lib}:{env.get('LD_LIBRARY_PATH', '')}"
+    cuda_home = env.get("CUDA_HOME") or env.get("CUDA_PATH")
+    if cuda_home and os.path.isdir(os.path.join(cuda_home, "lib64")):
+        env["LD_LIBRARY_PATH"] = f"{os.path.join(cuda_home, 'lib64')}:{env.get('LD_LIBRARY_PATH', '')}"
     out = subprocess.check_output([str(vdna_bin), "info", "--weights", str(cudw)], text=True, env=env)
     assert "CUDW v2:" in out
     assert "hidden_size     : 128" in out

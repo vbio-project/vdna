@@ -67,4 +67,8 @@ vdna-serve --weights weights/enformer.cudw --gpus auto --host 127.0.0.1 --port 8
 vdna-batch predict --weights weights/borzoi_rep0.cudw --fasta regions.fa --gpus auto --out preds.jsonl
 ```
 
-See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full design specification and [docs/VERIFICATION_AND_BENCHMARK_PROTOCOL.md](docs/VERIFICATION_AND_BENCHMARK_PROTOCOL.md) for the pre-release parity, hardening, and paired GPU benchmark protocol.
+See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full design specification, [docs/VERIFICATION_AND_BENCHMARK_PROTOCOL.md](docs/VERIFICATION_AND_BENCHMARK_PROTOCOL.md) for the pre-release parity, hardening, and paired GPU benchmark protocol, and [benchmarks/README.md](benchmarks/README.md) for the exact metric-to-code benchmark guide.
+
+## License
+
+`vdna` is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). Upstream model weights are never bundled in this repository and remain governed by their original authors' licenses (see [NOTICE](NOTICE)).

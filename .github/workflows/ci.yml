@@ -1,0 +1,66 @@
+name: CI (CPU Tests & macOS Metal Build)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "LICENSE"
+      - "NOTICE"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "LICENSE"
+      - "NOTICE"
+  workflow_dispatch:
+
+concurrency:
+  group: vdna-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-cpu-tests:
+    name: Linux Python 3.12 CPU & Hardening Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install vdna + dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" numpy
+      - name: Run CPU unit & hardening pytest suites
+        run: |
+          pytest -v tests/test_cpu_unit.py tests/test_hardening.py
+      - name: Verify CLI & benchmark entrypoints
+        run: |
+          python3 -m vdna.serve --help
+          python3 -m vdna.batch --help
+          python3 benchmarks/parity_suite.py --help
+          python3 benchmarks/bench_paired_gpu.py --help
+
+  macos-metal-build:
+    name: macOS arm64 Apple Silicon Metal Build & Tests
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" numpy
+      - name: Build native Metal binary (vdna)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run CPU & native binary hardening tests
+        run: |
+          pytest -v tests/test_cpu_unit.py tests/test_hardening.py

@@ -1,0 +1,30 @@
+vDNA — Native Genomic Foundation Model Inference & Serving Engine
+Copyright 2026 vBio Project contributors
+
+This product includes original software licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Model Weights & Upstream Architectures
+--------------------------------------
+`vdna` does NOT bundle, redistribute, or re-license any model weights. Packing scripts download
+official checkpoints directly from their respective upstream hosts, where each model remains
+governed by its own upstream license and terms of use:
+
+1. Evo 2 (StripedHyena2: 1B, 7B, 20B, 40B)
+   - Upstream authors: Arc Institute, Stanford University, NVIDIA, UC Berkeley, UCSF
+   - Upstream reference: https://github.com/ArcInstitute/evo2 & https://github.com/Zymrael/vortex
+   - Checkpoint license: NVIDIA Open Model License / Apache-2.0 (see upstream model cards)
+
+2. DNABERT-2 (117M)
+   - Upstream authors: MAGICS-Lab (Zhihan Zhou et al.)
+   - Upstream reference: https://huggingface.co/zhihan1996/DNABERT-2-117M
+   - Checkpoint license: Apache License 2.0
+
+3. Enformer
+   - Upstream authors: Google DeepMind (Žiga Avsec et al.); PyTorch port by EleutherAI / Phil Wang
+   - Upstream reference: https://huggingface.co/EleutherAI/enformer-official-rough
+   - Checkpoint license: Apache License 2.0
+
+4. Borzoi
+   - Upstream authors: Calico Life Sciences (Johannes Linder et al.); PyTorch port by Johannes Hingerl
+   - Upstream reference: https://huggingface.co/johahi/borzoi-replicate-0
+   - Checkpoint license: Apache License 2.0
