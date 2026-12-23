@@ -1,5 +1,6 @@
 #include "models/evo2/evo2_engine.cuh"
 #include "models/dnabert2/dnabert2_engine.cuh"
+#include "models/enformer/enformer_engine.cuh"
 #include "common/model_registry.hpp"
 #include "common/serve_ipc.hpp"
 
@@ -22,8 +23,11 @@ void print_usage() {
                  "  vdna score        --weights <model.cudw> [--seq <DNA> | --prompts-csv <csv> | --fasta <fa>]\n"
                  "                    [--fast | --exact] [--fp8-mode auto|native|surgery|dequant|emul]\n"
                  "                    [--prepend-bos] [--reverse-complement] [--expected-loss <f>] [--eps <f>]\n"
-                 "  vdna embed        --weights <model.cudw> --seq <DNA> --layer <name> [--layer <name>...]\n"
-                 "                    [--out-dir <dir>] [--logits] [--fast | --exact] [--fp8-mode ...]\n"
+                 "  vdna embed        --weights <model.cudw> [--seq <DNA> | --fasta <fa>] --layer <name> [--layer <name>...]\n"
+                 "                    [--out-dir <dir>] [--logits] [--head human|mouse|both|none] [--target-length <N>]\n"
+                 "                    [--fast | --exact] [--fp8-mode ...]\n"
+                 "  vdna predict      --weights <model.cudw> [--seq <DNA> | --fasta <fa>] [--head human|mouse|both|none]\n"
+                 "                    [--target-length <N>] [--layer <name>...] [--out-dir <dir>] [--fast | --exact]\n"
                  "  vdna generate     --weights <model.cudw> --prompt <DNA> [--n-tokens <N>] [--batch-size <B>]\n"
                  "                    [--temperature <T>] [--top-k <K>] [--top-p <P>] [--seed <S>]\n"
                  "                    [--dna-only] [--no-graph] [--fast | --exact] [--fp8-mode ...]\n"
@@ -349,6 +353,147 @@ int run_dnabert2_serve_loop(vdna::dnabert2::DnaBert2Engine& engine) {
     return 0;
 }
 
+int run_enformer_serve_loop(vdna::enformer::EnformerEngine& engine) {
+    using namespace vdna::serve;
+    auto st = engine.arena_stats();
+    std::ostringstream extra;
+    extra << "\"model_type\":\"enformer\""
+          << ",\"sm\":" << engine.device_sm()
+          << ",\"weights_mb\":" << fmt_double(engine.weights().total_bytes() / (1024.0 * 1024.0), 2)
+          << ",\"human_tracks\":" << engine.config().human_tracks
+          << ",\"mouse_tracks\":" << engine.config().mouse_tracks;
+    emit_ready_banner(engine.config().source_name,
+                      st.vmm_active, st.physical_mapped_bytes / (1024.0 * 1024.0), extra.str());
+
+    std::string line;
+    bool overflow = false;
+    while (read_json_line(std::cin, line, overflow)) {
+        if (overflow) {
+            emit_error_reply("", "Request line exceeds 64 MiB limit");
+            continue;
+        }
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            auto req = parse_json(line);
+            req_id = req.get_id_string("id");
+            std::string op = req.get_string("op", "");
+            if (op == "quit" || op == "shutdown") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"event\":\"shutdown\"}";
+                emit_json_line(oss.str());
+                return 0;
+            } else if (op == "ping") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"pong\":true}";
+                emit_json_line(oss.str());
+            } else if (op == "stats") {
+                auto a = engine.arena_stats();
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"model_type\":\"enformer\""
+                    << ",\"vmm_active\":" << (a.vmm_active ? "true" : "false")
+                    << ",\"vmm_mapped_mb\":" << fmt_double(a.physical_mapped_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"vmm_peak_mb\":" << fmt_double(a.peak_used_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2) << "}";
+                emit_json_line(oss.str());
+            } else if (op == "trim") {
+                int64_t keep_mb_raw = req.get_int64("keep_mb", 0);
+                if (keep_mb_raw < 0 || keep_mb_raw > (1LL << 30)) {
+                    throw std::runtime_error("keep_mb out of valid range");
+                }
+                size_t reclaimed = engine.trim_arena(static_cast<size_t>(keep_mb_raw) << 20);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2) << "}";
+                emit_json_line(oss.str());
+            } else if (op == "embed") {
+                std::string seq = req.get_string("seq");
+                int target_len = req.get_int("target_length", -1);
+                auto r = engine.predict(seq, "none", target_len, {}, false);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"seq_len_bp\":" << r.seq_len_bp
+                    << ",\"trunk_bins\":" << r.trunk_bins
+                    << ",\"target_bins\":" << r.target_bins
+                    << ",\"hidden_size\":" << r.emb_dim
+                    << ",\"elapsed_ms\":" << fmt_double(r.elapsed_ms, 3)
+                    << ",\"embedding\":[";
+                for (size_t i = 0; i < r.mean_embedding.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << fmt_double(r.mean_embedding[i], 6);
+                }
+                oss << "]}";
+                emit_json_line(oss.str());
+            } else if (op == "predict") {
+                std::string seq = req.get_string("seq");
+                std::string head = req.get_string("head", "human");
+                int target_len = req.get_int("target_length", -1);
+                std::vector<int> tracks;
+                auto it_tr = req.obj.find("tracks");
+                if (it_tr != req.obj.end() && it_tr->second.is_array()) {
+                    for (const auto& tv : it_tr->second.arr) {
+                        tracks.push_back(static_cast<int>(tv.num));
+                    }
+                }
+                auto r = engine.predict(seq, head, target_len, {}, false);
+                const auto& data = (head == "mouse") ? r.mouse_f32 : r.human_f32;
+                int n_tracks = (head == "mouse") ? r.mouse_tracks : r.human_tracks;
+
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"head\":" << json_escape(head)
+                    << ",\"seq_len_bp\":" << r.seq_len_bp
+                    << ",\"trunk_bins\":" << r.trunk_bins
+                    << ",\"target_bins\":" << r.target_bins
+                    << ",\"num_tracks\":" << n_tracks
+                    << ",\"elapsed_ms\":" << fmt_double(r.elapsed_ms, 3);
+                if (!tracks.empty() && !data.empty()) {
+                    oss << ",\"tracks\":[";
+                    for (size_t ti = 0; ti < tracks.size(); ++ti) {
+                        if (ti > 0) oss << ",";
+                        oss << tracks[ti];
+                    }
+                    oss << "],\"predictions\":[";
+                    for (int b = 0; b < r.target_bins; ++b) {
+                        if (b > 0) oss << ",";
+                        oss << "[";
+                        for (size_t ti = 0; ti < tracks.size(); ++ti) {
+                            if (ti > 0) oss << ",";
+                            int tr = tracks[ti];
+                            if (tr < 0 || tr >= n_tracks) {
+                                throw std::runtime_error("Track index out of range: " + std::to_string(tr));
+                            }
+                            oss << fmt_double(data[static_cast<size_t>(b) * n_tracks + tr], 6);
+                        }
+                        oss << "]";
+                    }
+                    oss << "]";
+                } else if (!data.empty()) {
+                    double sum = 0.0;
+                    float mx = 0.0f;
+                    for (float v : data) {
+                        sum += v;
+                        if (v > mx) mx = v;
+                    }
+                    oss << ",\"mean_value\":" << fmt_double(sum / static_cast<double>(data.size()), 6)
+                        << ",\"max_value\":" << fmt_double(mx, 6);
+                }
+                oss << "}";
+                emit_json_line(oss.str());
+            } else {
+                emit_error_reply(req_id, "Unknown op for enformer: " + op);
+            }
+        } catch (const std::exception& e) {
+            emit_error_reply(req_id, e.what());
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -364,6 +509,7 @@ int main(int argc, char** argv) {
     std::string prompts_csv;
     std::string fasta_path;
     std::string out_dir;
+    std::string head = "human";
     std::vector<std::string> layers;
     bool prepend_bos = false;
     bool avg_rc = false;
@@ -374,6 +520,7 @@ int main(int argc, char** argv) {
     int prefill_len = 160;
     int decode_steps = 32;
     int batch_size = 1;
+    int target_length = -1;
     vdna::evo2::SampleConfig sample_cfg;
     vdna::evo2::PrecisionMode precision = vdna::evo2::PrecisionMode::Fast;
     vdna::evo2::Fp8Mode fp8_mode = vdna::evo2::Fp8Mode::Auto;
@@ -391,6 +538,8 @@ int main(int argc, char** argv) {
         else if (a == "--fasta") fasta_path = need("--fasta");
         else if (a == "--layer") layers.push_back(need("--layer"));
         else if (a == "--out-dir") out_dir = need("--out-dir");
+        else if (a == "--head") head = need("--head");
+        else if (a == "--target-length") target_length = std::stoi(need("--target-length"));
         else if (a == "--logits") want_logits = true;
         else if (a == "--prepend-bos") prepend_bos = true;
         else if (a == "--reverse-complement") avg_rc = true;
@@ -440,6 +589,22 @@ int main(int argc, char** argv) {
                             cfg.intermediate_size);
                 std::printf("  vocab_size      : %d (bpe_merges=%zu)\n",
                             cfg.vocab_size, cfg.merge_ranks.size());
+                return 0;
+            }
+            if (fam == vdna::ModelFamily::Enformer) {
+                auto cfg = vdna::enformer::EnformerConfig::from_json(slab.meta_json());
+                std::printf("CUDW v%u: %s\n", slab.version(), weights_path.c_str());
+                std::printf("  model_type      : %s\n", cfg.model_type.c_str());
+                std::printf("  source_name     : %s\n", cfg.source_name.c_str());
+                std::printf("  tensors         : %zu\n", slab.num_tensors());
+                std::printf("  slab_size_mb    : %.2f MiB\n", slab.total_bytes() / (1024.0 * 1024.0));
+                std::printf("  dim             : %d (depth=%d, heads=%d, d_qk=%d, d_v=%d)\n",
+                            cfg.dim, cfg.depth, cfg.heads, cfg.attn_dim_key, cfg.dim_value());
+                std::printf("  downsamples     : %d (%dx, target_length=%d)\n",
+                            cfg.num_downsamples, cfg.total_downsample(), cfg.target_length);
+                std::printf("  output_heads    : human=%d, mouse=%d (tf_gammas=%s)\n",
+                            cfg.human_tracks, cfg.mouse_tracks,
+                            slab.has("rel_pos.tf_gammas") ? "embedded" : "analytic");
                 return 0;
             }
             auto cfg = vdna::evo2::Evo2Config::from_json(slab.meta_json());
@@ -523,13 +688,64 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        if (cmd == "embed") {
-            if (weights_path.empty() || seq.empty()) {
-                throw std::runtime_error("embed requires --weights and --seq");
+        if (cmd == "embed" || cmd == "predict") {
+            if (weights_path.empty()) {
+                throw std::runtime_error(cmd + " requires --weights");
+            }
+            if (seq.empty() && !fasta_path.empty()) {
+                auto recs = read_fasta(fasta_path);
+                if (recs.empty()) throw std::runtime_error("No sequences found in FASTA: " + fasta_path);
+                seq = recs[0].second;
+            }
+            if (seq.empty()) {
+                throw std::runtime_error(cmd + " requires --seq or --fasta");
             }
             vdna::WeightSlab probe;
             probe.inspect_header(weights_path);
             auto fam = vdna::detect_model_family(probe.meta_json());
+            if (fam == vdna::ModelFamily::Enformer) {
+                vdna::enformer::EnformerEngine engine;
+                auto pmode = (precision == vdna::evo2::PrecisionMode::Fast)
+                                 ? vdna::enformer::PrecisionMode::Fast
+                                 : vdna::enformer::PrecisionMode::Exact;
+                engine.load(weights_path, pmode);
+                bool want_emb = !out_dir.empty();
+                auto res = engine.predict(seq, head, target_length, layers, want_emb);
+                std::printf("vdna %s [enformer] | %s (sm_%d) | mode=%s | bp=%d -> bins=%d -> crop=%d | Time=%.2f ms | Peak Arena=%.1f MiB\n",
+                            cmd.c_str(), vdna::get_device_name().c_str(), engine.device_sm(),
+                            pmode == vdna::enformer::PrecisionMode::Fast ? "fast" : "exact",
+                            res.seq_len_bp, res.trunk_bins, res.target_bins, res.elapsed_ms,
+                            engine.arena_stats().peak_used_bytes / (1024.0 * 1024.0));
+                for (const auto& name : layers) {
+                    auto it = res.layers.find(name);
+                    if (it == res.layers.end()) {
+                        throw std::runtime_error("Requested layer was not captured: " + name);
+                    }
+                    const auto& cap = it->second;
+                    double l2 = 0.0;
+                    for (float v : cap.data_f32) l2 += static_cast<double>(v) * v;
+                    std::printf("  %s: shape=(%d, %d) norm=%.6e\n",
+                                name.c_str(), cap.rows, cap.cols, std::sqrt(l2));
+                    if (!out_dir.empty()) {
+                        std::string safe = name;
+                        for (char& c : safe) if (c == '/') c = '_';
+                        write_f32_bin(out_dir + "/" + safe + ".f32", cap.data_f32);
+                    }
+                }
+                if (!out_dir.empty()) {
+                    if (!res.embeddings_f32.empty()) {
+                        write_f32_bin(out_dir + "/embeddings.f32", res.embeddings_f32);
+                    }
+                    write_f32_bin(out_dir + "/mean_embedding.f32", res.mean_embedding);
+                    if (!res.human_f32.empty()) {
+                        write_f32_bin(out_dir + "/human.f32", res.human_f32);
+                    }
+                    if (!res.mouse_f32.empty()) {
+                        write_f32_bin(out_dir + "/mouse.f32", res.mouse_f32);
+                    }
+                }
+                return 0;
+            }
             if (fam == vdna::ModelFamily::DnaBert2) {
                 vdna::dnabert2::DnaBert2Engine engine;
                 auto pmode = (precision == vdna::evo2::PrecisionMode::Fast)
@@ -679,6 +895,14 @@ int main(int argc, char** argv) {
                                  : vdna::dnabert2::PrecisionMode::Exact;
                 engine.load(weights_path, pmode);
                 return run_dnabert2_serve_loop(engine);
+            }
+            if (fam == vdna::ModelFamily::Enformer) {
+                vdna::enformer::EnformerEngine engine;
+                auto pmode = (precision == vdna::evo2::PrecisionMode::Fast)
+                                 ? vdna::enformer::PrecisionMode::Fast
+                                 : vdna::enformer::PrecisionMode::Exact;
+                engine.load(weights_path, pmode);
+                return run_enformer_serve_loop(engine);
             }
             vdna::evo2::Evo2Engine engine;
             engine.load(weights_path, precision, fp8_mode);

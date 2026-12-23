@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import pack_enformer  # noqa: E402
 import pack_evo2  # noqa: E402
 from vdna.client import VDnaClient  # noqa: E402
 from vdna.serve import create_server  # noqa: E402
@@ -116,6 +117,90 @@ def test_cudw_v2_pack_and_native_info(tmp_path: Path) -> None:
     assert "layer0_table=embedded" in out
 
 
+def test_enformer_pack_and_native_info(tmp_path: Path) -> None:
+    src = tmp_path / "tiny_enformer"
+    src.mkdir(parents=True)
+    dim, half, depth, heads, d_qk = 16, 8, 1, 2, 4
+    cfg = {
+        "model_type": "enformer",
+        "_name_or_path": "tiny-enformer",
+        "dim": dim,
+        "depth": depth,
+        "heads": heads,
+        "attn_dim_key": d_qk,
+        "dim_divisible_by": 4,
+        "num_downsamples": 3,
+        "target_length": 4,
+        "output_heads": {"human": 5, "mouse": 3},
+    }
+    (src / "config.json").write_text(json.dumps(cfg))
+
+    def add_bn(sd: dict, p: str, c: int) -> None:
+        sd[f"{p}.weight"] = torch.ones(c)
+        sd[f"{p}.bias"] = torch.zeros(c)
+        sd[f"{p}.running_mean"] = torch.zeros(c)
+        sd[f"{p}.running_var"] = torch.ones(c)
+        sd[f"{p}.num_batches_tracked"] = torch.tensor(0)
+
+    sd: dict[str, torch.Tensor] = {}
+    sd["stem.0.weight"] = torch.randn(half, 4, 15)
+    sd["stem.0.bias"] = torch.zeros(half)
+    add_bn(sd, "stem.1.fn.0", half)
+    sd["stem.1.fn.2.weight"] = torch.randn(half, half, 1)
+    sd["stem.1.fn.2.bias"] = torch.zeros(half)
+    sd["stem.2.to_attn_logits.weight"] = torch.randn(half, half, 1, 1)
+
+    chans = [half] + pack_enformer.exponential_linspace_int(half, dim, 2, 4)
+    for b, (ci, co) in enumerate(zip(chans[:-1], chans[1:])):
+        p = f"conv_tower.{b}."
+        add_bn(sd, f"{p}0.0", ci)
+        sd[f"{p}0.2.weight"] = torch.randn(co, ci, 5)
+        sd[f"{p}0.2.bias"] = torch.zeros(co)
+        add_bn(sd, f"{p}1.fn.0", co)
+        sd[f"{p}1.fn.2.weight"] = torch.randn(co, co, 1)
+        sd[f"{p}1.fn.2.bias"] = torch.zeros(co)
+        sd[f"{p}2.to_attn_logits.weight"] = torch.randn(co, co, 1, 1)
+
+    for l in range(depth):
+        p = f"transformer.{l}."
+        sd[f"{p}0.fn.0.weight"] = torch.ones(dim)
+        sd[f"{p}0.fn.0.bias"] = torch.zeros(dim)
+        sd[f"{p}0.fn.1.to_q.weight"] = torch.randn(heads * d_qk, dim)
+        sd[f"{p}0.fn.1.to_k.weight"] = torch.randn(heads * d_qk, dim)
+        sd[f"{p}0.fn.1.to_v.weight"] = torch.randn(dim, dim)
+        sd[f"{p}0.fn.1.to_out.weight"] = torch.randn(dim, dim)
+        sd[f"{p}0.fn.1.to_out.bias"] = torch.zeros(dim)
+        sd[f"{p}0.fn.1.to_rel_k.weight"] = torch.randn(heads * d_qk, dim // heads)
+        sd[f"{p}0.fn.1.rel_content_bias"] = torch.zeros(1, heads, 1, d_qk)
+        sd[f"{p}0.fn.1.rel_pos_bias"] = torch.zeros(1, heads, 1, d_qk)
+        sd[f"{p}1.fn.0.weight"] = torch.ones(dim)
+        sd[f"{p}1.fn.0.bias"] = torch.zeros(dim)
+        sd[f"{p}1.fn.1.weight"] = torch.randn(2 * dim, dim)
+        sd[f"{p}1.fn.1.bias"] = torch.zeros(2 * dim)
+        sd[f"{p}1.fn.4.weight"] = torch.randn(dim, 2 * dim)
+        sd[f"{p}1.fn.4.bias"] = torch.zeros(dim)
+
+    add_bn(sd, "final_pointwise.1.0", dim)
+    sd["final_pointwise.1.2.weight"] = torch.randn(2 * dim, dim, 1)
+    sd["final_pointwise.1.2.bias"] = torch.zeros(2 * dim)
+    sd["_heads.human.0.weight"] = torch.randn(5, 2 * dim)
+    sd["_heads.human.0.bias"] = torch.zeros(5)
+    sd["_heads.mouse.0.weight"] = torch.randn(3, 2 * dim)
+    sd["_heads.mouse.0.bias"] = torch.zeros(3)
+    torch.save(sd, str(src / "pytorch_model.bin"))
+
+    cudw = tmp_path / "tiny_enformer.cudw"
+    pack_enformer.pack_enformer_dir(src, cudw)
+    assert cudw.exists() and cudw.stat().st_size > 0
+
+    vdna_bin = ROOT / "build" / "vdna"
+    if not vdna_bin.exists():
+        pytest.skip("native vdna binary not built")
+    out = subprocess.check_output([str(vdna_bin), "info", "--weights", str(cudw)], text=True)
+    assert "model_type      : enformer" in out
+    assert "human=5, mouse=3" in out
+
+
 class _MockWorker:
     def __init__(self) -> None:
         self.ready_info = {"event": "ready", "model": "mock-evo2", "vmm_active": True}
@@ -125,6 +210,16 @@ class _MockWorker:
 
     def embed(self, seq: str, pooling: str = "mean"):
         return {"ok": True, "num_tokens": 5, "hidden_size": 4, "pooling": pooling, "embedding": [0.1, 0.2, 0.3, 0.4]}
+
+    def predict(self, seq: str, head: str = "human", target_length: int = -1, tracks=None):
+        return {
+            "ok": True,
+            "head": head,
+            "seq_len_bp": len(seq),
+            "target_bins": 2 if target_length < 0 else target_length,
+            "tracks": tracks or [0],
+            "predictions": [[0.5] * len(tracks or [0])] * 2,
+        }
 
     def score(self, seq: str, prepend_bos: bool = False, reverse_complement: bool = False):
         return {
@@ -169,6 +264,8 @@ def test_http_server_and_client() -> None:
         assert sc["mean_nll"] == 0.42 and sc["num_tokens"] == 9 and sc["rc"] is True
         emb = cli.embed("ACGTACGT", pooling="mean")
         assert emb["ok"] is True and emb["hidden_size"] == 4 and len(emb["embedding"]) == 4
+        pr = cli.predict("ACGT" * 32, head="human", tracks=[0, 5])
+        assert pr["ok"] is True and pr["head"] == "human" and len(pr["predictions"]) == 2
         gen = cli.generate("ACGT", n_tokens=16)
         assert len(gen["sequence"]) == 16 and gen["graph_used"] is True
         gb = cli.generate_batch(["ACGT", "ACGT", "TGCA"], n_tokens=16)

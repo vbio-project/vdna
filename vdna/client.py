@@ -109,6 +109,19 @@ class VDnaLocalWorker:
     def embed(self, seq: str, *, pooling: str = "mean") -> dict[str, Any]:
         return self.request("embed", seq=seq, pooling=pooling)
 
+    def predict(
+        self,
+        seq: str,
+        *,
+        head: str = "human",
+        target_length: int = -1,
+        tracks: list[int] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"seq": seq, "head": head, "target_length": target_length}
+        if tracks is not None:
+            payload["tracks"] = tracks
+        return self.request("predict", **payload)
+
     def score(
         self,
         seq: str,
@@ -239,6 +252,19 @@ class VDnaClient:
 
     def embed(self, seq: str, *, pooling: str = "mean") -> dict[str, Any]:
         return self._call("POST", "/v1/embed", {"seq": seq, "pooling": pooling})
+
+    def predict(
+        self,
+        seq: str,
+        *,
+        head: str = "human",
+        target_length: int = -1,
+        tracks: list[int] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"seq": seq, "head": head, "target_length": target_length}
+        if tracks is not None:
+            body["tracks"] = tracks
+        return self._call("POST", "/v1/predict", body)
 
     def score(self, seq: str, *, prepend_bos: bool = False, reverse_complement: bool = False) -> dict[str, Any]:
         return self._call(

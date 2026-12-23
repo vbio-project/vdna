@@ -635,12 +635,12 @@ public:
     cublasLtHandle_t lt() const { return lt_; }
     cudaStream_t stream() const { return stream_; }
 
-    // Row-major BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bf16 bias)
+    // Row-major BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T + beta * Y (+ optional bf16 bias)
     void linear_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W,
                      const __nv_bfloat16* bias, __nv_bfloat16* Y,
-                     int M, int N, int K) const {
+                     int M, int N, int K, float beta = 0.0f) const {
         if (M <= 0 || N <= 0 || K <= 0) return;
-        float alpha = 1.0f, beta = 0.0f;
+        float alpha = 1.0f;
         CUBLAS_CHECK(cublasGemmEx(
             cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
             N, M, K, &alpha,
@@ -655,12 +655,12 @@ public:
         }
     }
 
-    // Row-major BF16 GEMM -> FP32 output (used for LM head logits scoring)
+    // Row-major BF16 GEMM -> FP32 output (LM head logits, multi-tap Conv1D FP32 accum)
     void linear_bf16_f32out(const __nv_bfloat16* X, const __nv_bfloat16* W,
                             const __nv_bfloat16* bias, float* Y,
-                            int M, int N, int K) const {
+                            int M, int N, int K, float beta = 0.0f) const {
         if (M <= 0 || N <= 0 || K <= 0) return;
-        float alpha = 1.0f, beta = 0.0f;
+        float alpha = 1.0f;
         CUBLAS_CHECK(cublasGemmEx(
             cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
             N, M, K, &alpha,
@@ -675,17 +675,18 @@ public:
         }
     }
 
-    // Row-major strict IEEE FP32 GEMM: Y[M, N] = X[M, K] @ W_bf16[N, K]^T (+ bias)
+    // Row-major strict IEEE FP32 GEMM: Y[M, N] = X[M, K] @ W_bf16[N, K]^T + beta * Y (+ bias)
     // Dequantizes W_bf16 -> FP32 in scratch arena so we never double weight VRAM.
     void linear_f32_from_bf16w(const float* X, const __nv_bfloat16* W_bf16,
                                const __nv_bfloat16* bias, float* Y,
-                               int M, int N, int K, DeviceArena& scratch) const {
+                               int M, int N, int K, DeviceArena& scratch,
+                               float beta = 0.0f) const {
         if (M <= 0 || N <= 0 || K <= 0) return;
         ArenaScope sc(scratch);
         size_t wn = static_cast<size_t>(N) * K;
         float* W_f32 = scratch.alloc<float>(wn);
         launch_cast_bf16_to_f32(W_bf16, W_f32, wn, stream_);
-        float alpha = 1.0f, beta = 0.0f;
+        float alpha = 1.0f;
         CUBLAS_CHECK(cublasGemmEx(
             cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
             N, M, K, &alpha,
@@ -698,6 +699,50 @@ public:
             size_t total = static_cast<size_t>(M) * N;
             add_bias_f32_bf16_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(Y, bias, M, N);
         }
+    }
+
+    // Row-major strided batched GEMM -> FP32 output:
+    //   C[b, M, N] = A[b, M, K] @ B[b, N, K]^T
+    template <typename ActT>
+    void batched_matmul_nt_f32out(const ActT* A, const ActT* B, float* C,
+                                  int batch, int M, int N, int K,
+                                  long long strideA, long long strideB, long long strideC) const {
+        if (batch <= 0 || M <= 0 || N <= 0 || K <= 0) return;
+        float alpha = 1.0f, beta = 0.0f;
+        constexpr bool is_bf16 = std::is_same<ActT, __nv_bfloat16>::value;
+        cudaDataType_t dt = is_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+        cublasComputeType_t comp = is_bf16 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
+        cublasGemmAlgo_t algo = is_bf16 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            B, dt, K, strideB,
+            A, dt, K, strideA,
+            &beta,
+            C, CUDA_R_32F, N, strideC,
+            batch, comp, algo));
+    }
+
+    // Row-major strided batched GEMM:
+    //   C[b, M, N] = A[b, M, K] @ B[b, K, N]
+    template <typename ActT>
+    void batched_matmul_nn(const ActT* A, const ActT* B, ActT* C,
+                           int batch, int M, int N, int K,
+                           long long strideA, long long strideB, long long strideC) const {
+        if (batch <= 0 || M <= 0 || N <= 0 || K <= 0) return;
+        float alpha = 1.0f, beta = 0.0f;
+        constexpr bool is_bf16 = std::is_same<ActT, __nv_bfloat16>::value;
+        cudaDataType_t dt = is_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+        cublasComputeType_t comp = is_bf16 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
+        cublasGemmAlgo_t algo = is_bf16 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            B, dt, N, strideB,
+            A, dt, K, strideA,
+            &beta,
+            C, dt, N, strideC,
+            batch, comp, algo));
     }
 
     // Native cuBLASLt static per-tensor E4M3 W8A8 GEMM (sm_89+):

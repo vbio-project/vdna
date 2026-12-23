@@ -73,6 +73,22 @@ def make_handler(worker: Any, api_key: str | None = None):
                         return
                     res = worker.embed(seq, pooling=str(body.get("pooling", "mean")))
                     self._send_json(HTTPStatus.OK, res)
+                elif self.path == "/v1/predict":
+                    seq = body.get("seq")
+                    if not isinstance(seq, str) or not seq:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "seq must be a non-empty string"})
+                        return
+                    tracks = body.get("tracks")
+                    if tracks is not None and (not isinstance(tracks, list) or not all(isinstance(t, int) for t in tracks)):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "tracks must be a list of integers"})
+                        return
+                    res = worker.predict(
+                        seq,
+                        head=str(body.get("head", "human")),
+                        target_length=int(body.get("target_length", -1)),
+                        tracks=tracks,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
                 elif self.path == "/v1/score":
                     seq = body.get("seq")
                     if not isinstance(seq, str) or len(seq) < 2:
