@@ -102,6 +102,8 @@ struct Evo2DecodeState {
     int batch_size = 1;
     int max_seq_len = 0;
     int cur_pos = 0;
+    int layer_begin = 0;
+    int layer_end = 0;
     std::vector<int32_t> cur_positions;  // [batch_size]
     bool is_bf16 = true;
 
@@ -147,7 +149,8 @@ struct Evo2DecodeState {
         graph_scratch_bytes = 0;
     }
 
-    void allocate(const Evo2Config& cfg, int max_len, bool bf16, int batch = 1);
+    void allocate(const Evo2Config& cfg, int max_len, bool bf16, int batch = 1,
+                  int l_begin = 0, int l_end = -1);
     void release();
 };
 
@@ -191,15 +194,33 @@ public:
               PrecisionMode precision = PrecisionMode::Fast,
               Fp8Mode fp8_mode = Fp8Mode::Auto);
 
+    // Multi-GPU pipeline stage loader: binds to `device_id` and streams ONLY layers [layer_begin, layer_end).
+    void load_stage(const std::string& cudw_path,
+                    int device_id,
+                    int layer_begin,
+                    int layer_end,
+                    bool has_embed,
+                    bool has_head,
+                    PrecisionMode precision = PrecisionMode::Fast,
+                    Fp8Mode fp8_mode = Fp8Mode::Auto);
+
     void release();
 
     const Evo2Config& config() const { return cfg_; }
     const WeightSlab& weights() const { return weights_; }
     PrecisionMode precision() const { return precision_; }
     Fp8Mode resolved_fp8_mode() const { return resolved_fp8_; }
+    int device_id() const { return device_id_; }
     int device_sm() const { return gemm_.sm(); }
+    int layer_begin() const { return layer_begin_; }
+    int layer_end() const { return layer_end_; }
+    bool has_embed() const { return has_embed_; }
+    bool has_head() const { return has_head_; }
+    cudaStream_t stream() const { return stream_; }
+    DeviceArena& arena() { return scratch_; }
     VmmStats arena_stats() const { return scratch_.stats(); }
     size_t trim_arena(size_t keep_bytes = 0) {
+        if (loaded_) CUDA_CHECK(cudaSetDevice(device_id_));
         // Invalidate any captured decode graphs that may reference trimmed VMM scratch pages
         cached_decode_state_.invalidate_graph();
         cached_batch_state_.invalidate_graph();
@@ -252,6 +273,26 @@ public:
     DecodeParityReport verify_prefill_vs_decode(const std::vector<int32_t>& tokens,
                                                 int prefill_len,
                                                 bool use_cuda_graph = true);
+
+    // Stage-level APIs used by Evo2PipelineEngine for native multi-GPU layer sharding
+    void run_stage_prefill(const std::vector<int32_t>& tokens,
+                           const void* d_x_in,
+                           void* d_x_out,
+                           float* d_logits_out,
+                           const std::vector<std::string>& capture_layers,
+                           std::unordered_map<std::string, LayerCapture>& captures,
+                           Evo2DecodeState* save_state,
+                           bool return_logits,
+                           bool last_token_logits_only);
+
+    void run_stage_decode_step(const std::vector<int32_t>& token_ids,
+                               Evo2DecodeState& state,
+                               std::vector<float>* out_logits,
+                               bool use_cuda_graph);
+
+    ScoreResult score_from_logits_device(const std::vector<int32_t>& tokens,
+                                         const float* d_logits,
+                                         bool keep_per_token = false);
 
 private:
     struct LayerPtrs {
@@ -317,7 +358,9 @@ private:
                           float* d_logits_out,
                           std::unordered_map<std::string, LayerCapture>& captures,
                           Evo2DecodeState* save_state = nullptr,
-                          bool last_token_logits_only = false);
+                          bool last_token_logits_only = false,
+                          const ActT* d_x_in = nullptr,
+                          ActT* d_x_out = nullptr);
 
     template <typename ActT>
     void run_decode_step_kernels(Evo2DecodeState& state);
@@ -327,6 +370,12 @@ private:
     DeviceArena scratch_;
     GemmContext gemm_;
     cudaStream_t stream_ = nullptr;
+
+    int device_id_ = 0;
+    int layer_begin_ = 0;
+    int layer_end_ = 0;
+    bool has_embed_ = true;
+    bool has_head_ = true;
 
     PrecisionMode precision_ = PrecisionMode::Fast;
     Fp8Mode resolved_fp8_ = Fp8Mode::Auto;

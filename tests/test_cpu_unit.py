@@ -20,7 +20,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pack_borzoi  # noqa: E402
 import pack_enformer  # noqa: E402
 import pack_evo2  # noqa: E402
+from vdna.batch import read_fasta, read_prompts_csv  # noqa: E402
 from vdna.client import VDnaClient  # noqa: E402
+from vdna.pool import VDnaWorkerPool  # noqa: E402
 from vdna.serve import create_server  # noqa: E402
 
 
@@ -280,14 +282,29 @@ def test_borzoi_pack_and_native_info(tmp_path: Path) -> None:
 
 
 class _MockWorker:
-    def __init__(self) -> None:
+    def __init__(self, gpu_id: str = "0") -> None:
+        self.gpu_id = gpu_id
         self.ready_info = {"event": "ready", "model": "mock-evo2", "vmm_active": True}
 
+    def ping(self):
+        return {"ok": True, "pong": True}
+
     def stats(self):
-        return {"ok": True, "vmm_active": True, "vmm_mapped_mb": 128.0}
+        return {
+            "ok": True,
+            "vmm_active": True,
+            "vmm_mapped_mb": 128.0,
+            "vmm_peak_mb": 256.0,
+            "vram_used_mb": 1000.0,
+            "vram_free_mb": 40000.0,
+            "prefix_cache_entries": 2,
+        }
 
     def embed(self, seq: str, pooling: str = "mean"):
-        return {"ok": True, "num_tokens": 5, "hidden_size": 4, "pooling": pooling, "embedding": [0.1, 0.2, 0.3, 0.4]}
+        return {"ok": True, "num_tokens": len(seq), "hidden_size": 4, "pooling": pooling, "embedding": [0.1, 0.2, 0.3, 0.4]}
+
+    def embed_batch(self, seqs: list[str], pooling: str = "mean"):
+        return {"ok": True, "batch_size": len(seqs), "num_gpus": 1, "results": [self.embed(s, pooling=pooling) for s in seqs]}
 
     def predict(self, seq: str, head: str = "human", target_length: int = -1, tracks=None):
         return {
@@ -299,6 +316,9 @@ class _MockWorker:
             "predictions": [[0.5] * len(tracks or [0])] * 2,
         }
 
+    def predict_batch(self, seqs: list[str], head: str = "human", target_length: int = -1, tracks=None):
+        return {"ok": True, "batch_size": len(seqs), "num_gpus": 1, "results": [self.predict(s, head=head, target_length=target_length, tracks=tracks) for s in seqs]}
+
     def score(self, seq: str, prepend_bos: bool = False, reverse_complement: bool = False):
         return {
             "ok": True,
@@ -308,6 +328,9 @@ class _MockWorker:
             "rc": reverse_complement,
         }
 
+    def score_batch(self, seqs: list[str], prepend_bos: bool = False, reverse_complement: bool = False):
+        return {"ok": True, "batch_size": len(seqs), "num_gpus": 1, "results": [self.score(s, prepend_bos=prepend_bos, reverse_complement=reverse_complement) for s in seqs]}
+
     def generate(self, prompt: str, n_tokens: int = 16, **kw):
         return {"ok": True, "sequence": "ACGT" * (n_tokens // 4), "mean_logprob": -0.35, "graph_used": True}
 
@@ -315,14 +338,19 @@ class _MockWorker:
         return {
             "ok": True,
             "batch_size": len(prompts),
-            "sequences": ["ACGT" * (n_tokens // 4) for _ in prompts],
+            "sequences": [f"{p[:2]}_" + "ACGT" * (n_tokens // 4) for p in prompts],
             "mean_logprobs": [-0.35 for _ in prompts],
             "graph_used": True,
+            "prefill_ms": 1.0,
+            "decode_ms": 10.0,
             "prefix_cache_hits": max(0, len(prompts) - 1),
         }
 
     def trim(self, keep_mb: int = 0, clear_prefix_cache: bool = False):
         return {"ok": True, "reclaimed_mb": 64.0, "keep_mb": keep_mb, "clear_prefix_cache": clear_prefix_cache}
+
+    def close(self) -> None:
+        pass
 
 
 def test_http_server_and_client() -> None:
@@ -352,3 +380,66 @@ def test_http_server_and_client() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_multi_gpu_worker_pool_and_http() -> None:
+    pool = VDnaWorkerPool("mock.cudw", gpus="0,1,2,3", worker_factory=lambda gid: _MockWorker(gid))
+    srv = create_server("127.0.0.1", 0, pool)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cli = VDnaClient(f"http://127.0.0.1:{port}")
+        h = cli.health()
+        assert h["ok"] is True and h["ready"]["num_gpus"] == 4 and h["ready"]["multi_gpu"] is True
+
+        st = cli.stats()
+        assert st["num_gpus"] == 4 and st["vmm_mapped_mb"] == 512.0 and len(st["workers"]) == 4
+
+        # Prefix-aware affinity: identical prompts route to the same GPU when idle
+        g1 = cli.generate("ACGTACGTACGT", n_tokens=16)
+        g2 = cli.generate("ACGTACGTACGT", n_tokens=16)
+        assert g1["gpu_id"] == g2["gpu_id"]
+
+        # Parallel batch fan-out preserves exact input order across 4 GPUs
+        sb = cli.score_batch(["ACGT", "TTTTAA", "GGGGCCCC", "AACCGGTT", "TGCATGCA"])
+        assert sb["num_gpus"] == 4 and sb["batch_size"] == 5
+        assert [r["num_tokens"] for r in sb["results"]] == [4, 6, 8, 8, 8]
+        assert len({r["gpu_id"] for r in sb["results"]}) == 4
+
+        eb = cli.embed_batch(["ACGT", "TGCA", "AAAA", "CCCC"])
+        assert eb["num_gpus"] == 4 and eb["batch_size"] == 4
+
+        pb = cli.predict_batch(["ACGT" * 32] * 4, head="human", tracks=[0, 2])
+        assert pb["num_gpus"] == 4 and pb["batch_size"] == 4
+
+        gb = cli.generate_batch(["AA11", "CC22", "GG33", "TT44", "AC55"], n_tokens=16)
+        assert gb["num_gpus"] == 4 and gb["batch_size"] == 5 and "wall_ms" in gb
+        assert [s[:2] for s in gb["sequences"]] == ["AA", "CC", "GG", "TT", "AC"]
+
+        # Single-GPU pool path also returns uniform wall_ms & num_gpus
+        pool1 = VDnaWorkerPool("mock.cudw", gpus="0", worker_factory=lambda gid: _MockWorker(gid))
+        try:
+            gb1 = pool1.generate_batch(["AA11", "CC22"], n_tokens=16)
+            assert gb1["num_gpus"] == 1 and "wall_ms" in gb1
+        finally:
+            pool1.close()
+
+        tr = cli.trim(0, clear_prefix_cache=True)
+        assert tr["num_gpus"] == 4 and tr["reclaimed_mb"] == 256.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        pool.close()
+
+
+def test_batch_io_parsers(tmp_path: Path) -> None:
+    fa = tmp_path / "seqs.fa"
+    fa.write_text(">s1\nACGT\nTGCA\n>s2\nGGGGAAAA\n")
+    recs = read_fasta(fa)
+    assert recs == [("s1", "ACGTTGCA"), ("s2", "GGGGAAAA")]
+
+    csv_p = tmp_path / "prompts.csv"
+    csv_p.write_text("seq,label\nACGTACGT,1\nTTTTCCCC,2\n")
+    rows = read_prompts_csv(csv_p)
+    assert rows == [("row_1", "ACGTACGT"), ("row_2", "TTTTCCCC")]

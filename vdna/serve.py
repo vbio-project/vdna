@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .client import VDnaLocalWorker
+from .pool import VDnaWorkerPool, parse_gpu_spec
 
 
 def make_handler(worker: Any, api_key: str | None = None):
@@ -73,6 +74,13 @@ def make_handler(worker: Any, api_key: str | None = None):
                         return
                     res = worker.embed(seq, pooling=str(body.get("pooling", "mean")))
                     self._send_json(HTTPStatus.OK, res)
+                elif self.path == "/v1/embed_batch":
+                    seqs = body.get("seqs")
+                    if not isinstance(seqs, list) or not seqs or not all(isinstance(s, str) and s for s in seqs):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "seqs must be a non-empty list of strings"})
+                        return
+                    res = worker.embed_batch(seqs, pooling=str(body.get("pooling", "mean")))
+                    self._send_json(HTTPStatus.OK, res)
                 elif self.path == "/v1/predict":
                     seq = body.get("seq")
                     if not isinstance(seq, str) or not seq:
@@ -89,6 +97,22 @@ def make_handler(worker: Any, api_key: str | None = None):
                         tracks=tracks,
                     )
                     self._send_json(HTTPStatus.OK, res)
+                elif self.path == "/v1/predict_batch":
+                    seqs = body.get("seqs")
+                    if not isinstance(seqs, list) or not seqs or not all(isinstance(s, str) and s for s in seqs):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "seqs must be a non-empty list of strings"})
+                        return
+                    tracks = body.get("tracks")
+                    if tracks is not None and (not isinstance(tracks, list) or not all(isinstance(t, int) for t in tracks)):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "tracks must be a list of integers"})
+                        return
+                    res = worker.predict_batch(
+                        seqs,
+                        head=str(body.get("head", "human")),
+                        target_length=int(body.get("target_length", -1)),
+                        tracks=tracks,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
                 elif self.path == "/v1/score":
                     seq = body.get("seq")
                     if not isinstance(seq, str) or len(seq) < 2:
@@ -96,6 +120,17 @@ def make_handler(worker: Any, api_key: str | None = None):
                         return
                     res = worker.score(
                         seq,
+                        prepend_bos=bool(body.get("prepend_bos", False)),
+                        reverse_complement=bool(body.get("reverse_complement", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                elif self.path == "/v1/score_batch":
+                    seqs = body.get("seqs")
+                    if not isinstance(seqs, list) or not seqs or not all(isinstance(s, str) and len(s) >= 2 for s in seqs):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "seqs must be a non-empty list of strings (len >= 2)"})
+                        return
+                    res = worker.score_batch(
+                        seqs,
                         prepend_bos=bool(body.get("prepend_bos", False)),
                         reverse_complement=bool(body.get("reverse_complement", False)),
                     )
@@ -158,14 +193,23 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--binary", default=None)
+    ap.add_argument("--gpus", default=None, help="GPU ids ('auto' for all visible GPUs, or comma-separated e.g. '0,1,2,3')")
     ap.add_argument("--exact", action="store_true")
     ap.add_argument("--fp8-mode", default="auto", choices=["auto", "native", "surgery", "dequant", "emul"])
     ap.add_argument("--api-key", default=None)
     args = ap.parse_args()
 
-    with VDnaLocalWorker(
-        args.weights, binary=args.binary, exact=args.exact, fp8_mode=args.fp8_mode
-    ) as worker:
+    gpu_ids = parse_gpu_spec(args.gpus, binary=args.binary) if args.gpus is not None else []
+    if len(gpu_ids) > 1 or args.gpus is not None:
+        ctx = VDnaWorkerPool(
+            args.weights, gpus=args.gpus, binary=args.binary, exact=args.exact, fp8_mode=args.fp8_mode
+        )
+    else:
+        ctx = VDnaLocalWorker(
+            args.weights, binary=args.binary, exact=args.exact, fp8_mode=args.fp8_mode
+        )
+
+    with ctx as worker:
         srv = create_server(args.host, args.port, worker, api_key=args.api_key)
         print(f"[vdna-serve] Listening on http://{args.host}:{args.port} | {worker.ready_info}", flush=True)
         try:

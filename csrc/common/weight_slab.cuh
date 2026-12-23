@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -179,6 +180,88 @@ public:
             tensor_order_.push_back(e.name);
             tensors_[e.name] = std::move(e);
         }
+    }
+
+    // Load only tensors matching `keep(name)` into a compact contiguous GPU slab
+    // (used by multi-GPU pipeline parallelism so each GPU only allocates its own layer shard).
+    void load_filtered(const std::string& path,
+                       const std::function<bool(const std::string&)>& keep,
+                       cudaStream_t stream = nullptr) {
+        release();
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) throw std::runtime_error("Failed to open weight pack: " + path);
+        uint64_t data_offset = 0;
+        uint64_t max_end = 0;
+        std::vector<TensorView> all_entries;
+        parse_header_stream(f, path, all_entries, data_offset, max_end);
+
+        struct ShardItem {
+            TensorView tv;
+            uint64_t file_offset = 0;
+            uint64_t local_offset = 0;
+        };
+        std::vector<ShardItem> kept;
+        uint64_t cur_off = 0;
+        for (auto& e : all_entries) {
+            if (!keep(e.name)) continue;
+            uint64_t aligned = (cur_off + 255ULL) & ~255ULL;
+            ShardItem item;
+            item.file_offset = e.offset;
+            item.local_offset = aligned;
+            item.tv = std::move(e);
+            item.tv.offset = aligned;
+            cur_off = aligned + item.tv.nbytes;
+            kept.push_back(std::move(item));
+        }
+
+        slab_bytes_ = cur_off;
+        if (slab_bytes_ == 0) return;
+        CUDA_CHECK(cudaMalloc(&d_slab_, slab_bytes_));
+
+        constexpr size_t kChunkBytes = 64ULL << 20;
+        size_t max_t = 0;
+        for (const auto& item : kept) {
+            max_t = std::max<size_t>(max_t, static_cast<size_t>(item.tv.nbytes));
+        }
+        size_t buf_sz = std::min<size_t>(kChunkBytes, std::max<size_t>(max_t, 1ULL << 20));
+        void* h_stage = nullptr;
+        bool pinned = (cudaMallocHost(&h_stage, buf_sz) == cudaSuccess);
+        std::vector<uint8_t> fallback_buf;
+        if (!pinned) {
+            cudaGetLastError();
+            fallback_buf.resize(buf_sz);
+            h_stage = fallback_buf.data();
+        }
+
+        auto* d_base = static_cast<uint8_t*>(d_slab_);
+        for (auto& item : kept) {
+            f.seekg(static_cast<std::streamoff>(data_offset + item.file_offset), std::ios::beg);
+            uint64_t rem = item.tv.nbytes;
+            uint64_t pos = 0;
+            while (rem > 0) {
+                size_t to_read = std::min<size_t>(buf_sz, static_cast<size_t>(rem));
+                f.read(reinterpret_cast<char*>(h_stage), static_cast<std::streamsize>(to_read));
+                if (!f) {
+                    if (pinned) cudaFreeHost(h_stage);
+                    release();
+                    throw std::runtime_error("Truncated weight pack data in: " + path);
+                }
+                if (stream) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_base + item.local_offset + pos, h_stage, to_read,
+                                               cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpy(d_base + item.local_offset + pos, h_stage, to_read,
+                                          cudaMemcpyHostToDevice));
+                }
+                pos += to_read;
+                rem -= to_read;
+            }
+            item.tv.d_ptr = d_base + item.local_offset;
+            tensor_order_.push_back(item.tv.name);
+            tensors_[item.tv.name] = std::move(item.tv);
+        }
+        if (pinned) cudaFreeHost(h_stage);
     }
 
     bool has(const std::string& name) const {

@@ -190,11 +190,15 @@ void Evo2DecodeState::release() {
     cur_positions.clear();
 }
 
-void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16, int batch) {
+void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16, int batch,
+                               int l_begin, int l_end) {
     if (max_len <= 0 || batch <= 0) {
         throw std::invalid_argument("Evo2DecodeState::allocate requires max_len > 0 and batch > 0");
     }
-    if (batch_size == batch && max_seq_len >= max_len && is_bf16 == bf16 && d_x != nullptr) {
+    int L_num = cfg.num_hidden_layers;
+    if (l_end < 0) l_end = L_num;
+    if (batch_size == batch && max_seq_len >= max_len && is_bf16 == bf16 &&
+        layer_begin == l_begin && layer_end == l_end && d_x != nullptr) {
         cur_pos = 0;
         cur_positions.assign(batch, 0);
         return;
@@ -203,6 +207,8 @@ void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16, in
     batch_size = batch;
     max_seq_len = max_len;
     cur_pos = 0;
+    layer_begin = l_begin;
+    layer_end = l_end;
     cur_positions.assign(batch, 0);
     is_bf16 = bf16;
 
@@ -215,13 +221,12 @@ void Evo2DecodeState::allocate(const Evo2Config& cfg, int max_len, bool bf16, in
     size_t elem = bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
     size_t B = static_cast<size_t>(batch);
 
-    int L_num = cfg.num_hidden_layers;
     k_cache.assign(L_num, nullptr);
     v_cache.assign(L_num, nullptr);
     short_state.assign(L_num, nullptr);
     inner_state.assign(L_num, nullptr);
 
-    for (int i = 0; i < L_num; ++i) {
+    for (int i = l_begin; i < l_end; ++i) {
         if (cfg.layer_kinds[i] == LayerKind::Attn) {
             size_t kv_bytes = B * static_cast<size_t>(nKV) * max_len * dh * elem;
             CUDA_CHECK(cudaMalloc(&k_cache[i], kv_bytes));
@@ -428,6 +433,9 @@ void Evo2Engine::ensure_fft_plan(int H_chunk, int N_fft) {
 }
 
 void Evo2Engine::release() {
+    if (loaded_) {
+        cudaSetDevice(device_id_);
+    }
     prefix_cache_.clear();
     cached_decode_state_.release();
     cached_batch_state_.release();
@@ -446,19 +454,67 @@ void Evo2Engine::release() {
 void Evo2Engine::load(const std::string& cudw_path,
                       PrecisionMode precision,
                       Fp8Mode fp8_mode) {
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    WeightSlab probe;
+    probe.inspect_header(cudw_path);
+    auto probe_cfg = Evo2Config::from_json(probe.meta_json());
+    load_stage(cudw_path, cur_dev, 0, probe_cfg.num_hidden_layers, true, true, precision, fp8_mode);
+}
+
+void Evo2Engine::load_stage(const std::string& cudw_path,
+                            int device_id,
+                            int layer_begin,
+                            int layer_end,
+                            bool has_embed,
+                            bool has_head,
+                            PrecisionMode precision,
+                            Fp8Mode fp8_mode) {
     release();
+    device_id_ = device_id;
+    layer_begin_ = layer_begin;
+    layer_end_ = layer_end;
+    has_embed_ = has_embed;
+    has_head_ = has_head;
     precision_ = precision;
+
+    CUDA_CHECK(cudaSetDevice(device_id_));
     CUDA_CHECK(cudaStreamCreate(&stream_));
     gemm_.init(stream_);
     gemm_.set_exact_math(precision_ == PrecisionMode::Exact);
 
-    weights_.load(cudw_path, stream_);
-    cfg_ = Evo2Config::from_json(weights_.meta_json());
+    WeightSlab probe;
+    probe.inspect_header(cudw_path);
+    cfg_ = Evo2Config::from_json(probe.meta_json());
+    bool has_l0_table = probe.has("model.layers.0.mixer.in_proj_token_table");
+    bool full_model = (layer_begin_ == 0 && layer_end_ == cfg_.num_hidden_layers && has_embed_ && has_head_);
+
+    if (full_model) {
+        weights_.load(cudw_path, stream_);
+    } else {
+        bool need_embed_w = has_embed_ || (has_head_ && cfg_.tie_word_embeddings);
+        weights_.load_filtered(
+            cudw_path,
+            [&](const std::string& name) -> bool {
+                if (name == "model.embed_tokens.weight") return need_embed_w;
+                if (name == "model.norm.weight" || name == "lm_head.weight") return has_head_;
+                constexpr const char* kPref = "model.layers.";
+                if (name.rfind(kPref, 0) == 0) {
+                    size_t dot = name.find('.', 13);
+                    if (dot != std::string::npos) {
+                        int idx = std::stoi(name.substr(13, dot - 13));
+                        return idx >= layer_begin_ && idx < layer_end_;
+                    }
+                }
+                return false;
+            },
+            stream_);
+    }
+
     resolve_weight_pointers();
 
     // 7B family (H == 4096) has no block-0 FP8 fast-accum cancellation and passes strict gate via Dequant.
     bool is_7b_non_sensitive = (cfg_.hidden_size == 4096);
-    bool has_l0_table = (!layers_.empty() && layers_[0].token_table != nullptr);
     if (!cfg_.use_fp8_input_projections) {
         resolved_fp8_ = Fp8Mode::Surgery;
     } else if (fp8_mode == Fp8Mode::Auto) {
@@ -490,9 +546,6 @@ void Evo2Engine::load(const std::string& cudw_path,
         resolved_fp8_ = fp8_mode;
     }
 
-    // Hybrid-channel surgery layers (e.g. evo2_20b layer 23) are executed in-place
-    // via GemmContext::linear_fp8_hybrid_cols during Surgery/Dequant modes.
-
     // Pre-reserve enough scratch for largest single-layer FP32 weight dequant (covers 20B/40B Exact capture!)
     size_t H = static_cast<size_t>(cfg_.hidden_size);
     size_t D_mlp = static_cast<size_t>(cfg_.intermediate_size);
@@ -505,16 +558,23 @@ void Evo2Engine::load(const std::string& cudw_path,
 }
 
 void Evo2Engine::resolve_weight_pointers() {
-    embed_w_ = weights_.bf16("model.embed_tokens.weight");
-    if (cfg_.tie_word_embeddings || !weights_.has("lm_head.weight")) {
-        lm_head_w_ = embed_w_;
-    } else {
-        lm_head_w_ = weights_.bf16("lm_head.weight");
+    embed_w_ = nullptr;
+    lm_head_w_ = nullptr;
+    final_norm_w_ = nullptr;
+    if (has_embed_ || (has_head_ && cfg_.tie_word_embeddings)) {
+        embed_w_ = weights_.bf16("model.embed_tokens.weight");
     }
-    final_norm_w_ = weights_.bf16("model.norm.weight");
+    if (has_head_) {
+        if (cfg_.tie_word_embeddings || !weights_.has("lm_head.weight")) {
+            lm_head_w_ = embed_w_;
+        } else {
+            lm_head_w_ = weights_.bf16("lm_head.weight");
+        }
+        final_norm_w_ = weights_.bf16("model.norm.weight");
+    }
 
-    layers_.resize(cfg_.num_hidden_layers);
-    for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+    layers_.assign(cfg_.num_hidden_layers, LayerPtrs{});
+    for (int i = layer_begin_; i < layer_end_; ++i) {
         auto& lp = layers_[i];
         lp.kind = cfg_.layer_kinds[i];
         std::string p = "model.layers." + std::to_string(i) + ".";
@@ -761,7 +821,9 @@ void Evo2Engine::run_forward_impl(const std::vector<int32_t>& tokens,
                                   float* d_logits_out,
                                   std::unordered_map<std::string, LayerCapture>& captures,
                                   Evo2DecodeState* save_state,
-                                  bool last_token_logits_only) {
+                                  bool last_token_logits_only,
+                                  const ActT* d_x_in,
+                                  ActT* d_x_out) {
     int L = static_cast<int>(tokens.size());
     int H = cfg_.hidden_size;
     int D_mlp = cfg_.intermediate_size;
@@ -789,11 +851,16 @@ void Evo2Engine::run_forward_impl(const std::vector<int32_t>& tokens,
     ActT* post = scratch_.alloc<ActT>(static_cast<size_t>(L) * H);
 
     size_t lh = static_cast<size_t>(L) * H;
-    embed_lookup_kernel<ActT><<<(lh + 255) / 256, 256, 0, stream_>>>(
-        d_tokens, embed_w_, x, L, H, V);
-    maybe_capture("embedding_layer", x, H);
+    if (has_embed_) {
+        embed_lookup_kernel<ActT><<<(lh + 255) / 256, 256, 0, stream_>>>(
+            d_tokens, embed_w_, x, L, H, V);
+        maybe_capture("embedding_layer", x, H);
+    } else {
+        if (!d_x_in) throw std::runtime_error("Non-first pipeline stage requires d_x_in");
+        CUDA_CHECK(cudaMemcpyAsync(x, d_x_in, lh * sizeof(ActT), cudaMemcpyDeviceToDevice, stream_));
+    }
 
-    for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+    for (int i = layer_begin_; i < layer_end_; ++i) {
         const auto& lp = layers_[i];
         std::string blk = "blocks." + std::to_string(i);
 
@@ -937,17 +1004,23 @@ void Evo2Engine::run_forward_impl(const std::vector<int32_t>& tokens,
         maybe_capture(blk, x, H);
     }
 
-    launch_evo2_rms_norm<ActT>(x, nullptr, final_norm_w_, post, nullptr,
-                               L, H, cfg_.rms_norm_eps, stream_);
-    maybe_capture("norm", post, H);
+    if (d_x_out != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(d_x_out, x, lh * sizeof(ActT), cudaMemcpyDeviceToDevice, stream_));
+    }
 
-    if (return_logits && d_logits_out != nullptr) {
-        const ActT* lm_in = last_token_logits_only ? (post + static_cast<size_t>(L - 1) * H) : post;
-        int lm_rows = last_token_logits_only ? 1 : L;
-        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-            gemm_.linear_bf16_f32out(lm_in, lm_head_w_, nullptr, d_logits_out, lm_rows, V, H);
-        } else {
-            gemm_.linear_f32_from_bf16w(lm_in, lm_head_w_, nullptr, d_logits_out, lm_rows, V, H, scratch_);
+    if (has_head_) {
+        launch_evo2_rms_norm<ActT>(x, nullptr, final_norm_w_, post, nullptr,
+                                   L, H, cfg_.rms_norm_eps, stream_);
+        maybe_capture("norm", post, H);
+
+        if (return_logits && d_logits_out != nullptr) {
+            const ActT* lm_in = last_token_logits_only ? (post + static_cast<size_t>(L - 1) * H) : post;
+            int lm_rows = last_token_logits_only ? 1 : L;
+            if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+                gemm_.linear_bf16_f32out(lm_in, lm_head_w_, nullptr, d_logits_out, lm_rows, V, H);
+            } else {
+                gemm_.linear_f32_from_bf16w(lm_in, lm_head_w_, nullptr, d_logits_out, lm_rows, V, H, scratch_);
+            }
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -980,10 +1053,12 @@ void Evo2Engine::run_decode_step_kernels(Evo2DecodeState& state) {
 
     size_t bh = static_cast<size_t>(B) * H;
     size_t bd = static_cast<size_t>(B) * D_mlp;
-    embed_lookup_kernel<ActT><<<(bh + 255) / 256, 256, 0, stream_>>>(
-        state.d_token, embed_w_, x, B, H, V);
+    if (has_embed_) {
+        embed_lookup_kernel<ActT><<<(bh + 255) / 256, 256, 0, stream_>>>(
+            state.d_token, embed_w_, x, B, H, V);
+    }
 
-    for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+    for (int i = layer_begin_; i < layer_end_; ++i) {
         const auto& lp = layers_[i];
 
         launch_evo2_rms_norm<ActT>(x, nullptr, lp.pre_norm_w, pre, nullptr,
@@ -1132,13 +1207,153 @@ void Evo2Engine::run_decode_step_kernels(Evo2DecodeState& state) {
         residual_add_inplace_kernel<ActT><<<(bh + 255) / 256, 256, 0, stream_>>>(x, m_out, bh);
     }
 
-    launch_evo2_rms_norm<ActT>(x, nullptr, final_norm_w_, post, nullptr,
-                               B, H, cfg_.rms_norm_eps, stream_);
-    if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
-        gemm_.linear_bf16_f32out(post, lm_head_w_, nullptr, state.d_logits, B, V, H);
-    } else {
-        gemm_.linear_f32_from_bf16w(post, lm_head_w_, nullptr, state.d_logits, B, V, H, scratch_);
+    if (has_head_) {
+        launch_evo2_rms_norm<ActT>(x, nullptr, final_norm_w_, post, nullptr,
+                                   B, H, cfg_.rms_norm_eps, stream_);
+        if constexpr (std::is_same<ActT, __nv_bfloat16>::value) {
+            gemm_.linear_bf16_f32out(post, lm_head_w_, nullptr, state.d_logits, B, V, H);
+        } else {
+            gemm_.linear_f32_from_bf16w(post, lm_head_w_, nullptr, state.d_logits, B, V, H, scratch_);
+        }
     }
+}
+
+void Evo2Engine::run_stage_prefill(const std::vector<int32_t>& tokens,
+                                   const void* d_x_in,
+                                   void* d_x_out,
+                                   float* d_logits_out,
+                                   const std::vector<std::string>& capture_layers,
+                                   std::unordered_map<std::string, LayerCapture>& captures,
+                                   Evo2DecodeState* save_state,
+                                   bool return_logits,
+                                   bool last_token_logits_only) {
+    if (!loaded_) throw std::runtime_error("Evo2Engine stage not loaded");
+    CUDA_CHECK(cudaSetDevice(device_id_));
+    if (precision_ == PrecisionMode::Fast) {
+        run_forward_impl<__nv_bfloat16>(
+            tokens, capture_layers, return_logits, d_logits_out, captures, save_state,
+            last_token_logits_only,
+            static_cast<const __nv_bfloat16*>(d_x_in),
+            static_cast<__nv_bfloat16*>(d_x_out));
+    } else {
+        run_forward_impl<float>(
+            tokens, capture_layers, return_logits, d_logits_out, captures, save_state,
+            last_token_logits_only,
+            static_cast<const float*>(d_x_in),
+            static_cast<float*>(d_x_out));
+    }
+    if (save_state != nullptr) {
+        int L = static_cast<int>(tokens.size());
+        save_state->cur_pos = L;
+        if (!save_state->cur_positions.empty()) save_state->cur_positions[0] = L;
+    }
+}
+
+void Evo2Engine::run_stage_decode_step(const std::vector<int32_t>& token_ids,
+                                       Evo2DecodeState& state,
+                                       std::vector<float>* out_logits,
+                                       bool use_cuda_graph) {
+    if (!loaded_) throw std::runtime_error("Evo2Engine stage not loaded");
+    CUDA_CHECK(cudaSetDevice(device_id_));
+    int B = state.batch_size;
+    int V = cfg_.vocab_size;
+
+    CUDA_CHECK(cudaMemcpyAsync(state.d_token, token_ids.data(),
+                               static_cast<size_t>(B) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(state.d_pos, state.cur_positions.data(),
+                               static_cast<size_t>(B) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+
+    if (use_cuda_graph) {
+        if (state.decode_graph_exec != nullptr &&
+            state.graph_scratch_epoch != scratch_.mapping_epoch()) {
+            state.invalidate_graph();
+        }
+        if (state.decode_graph_exec == nullptr) {
+            size_t H = static_cast<size_t>(cfg_.hidden_size);
+            size_t D_mlp = static_cast<size_t>(cfg_.intermediate_size);
+            size_t need_bytes = (precision_ == PrecisionMode::Exact)
+                                    ? (std::max(3 * H * H, D_mlp * H) * sizeof(float) + (64ULL << 20))
+                                    : (32ULL << 20);
+            scratch_.reserve(need_bytes);
+            size_t cap_mapped = scratch_.mapped_bytes();
+
+            cudaGraph_t graph = nullptr;
+            {
+                StreamCaptureGuard cap(stream_, &scratch_);
+                if (precision_ == PrecisionMode::Fast) {
+                    run_decode_step_kernels<__nv_bfloat16>(state);
+                } else {
+                    run_decode_step_kernels<float>(state);
+                }
+                cap.end(&graph);
+            }
+            CUDA_CHECK(cudaGraphInstantiate(&state.decode_graph_exec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            state.graph_scratch_epoch = scratch_.mapping_epoch();
+            state.graph_scratch_bytes = cap_mapped;
+        }
+        scratch_.reserve(state.graph_scratch_bytes);
+        CUDA_CHECK(cudaGraphLaunch(state.decode_graph_exec, stream_));
+    } else {
+        if (precision_ == PrecisionMode::Fast) {
+            run_decode_step_kernels<__nv_bfloat16>(state);
+        } else {
+            run_decode_step_kernels<float>(state);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (has_head_ && out_logits != nullptr) {
+        out_logits->resize(static_cast<size_t>(B) * V);
+        CUDA_CHECK(cudaMemcpyAsync(out_logits->data(), state.d_logits,
+                                   static_cast<size_t>(B) * V * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream_));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (int b = 0; b < B; ++b) ++state.cur_positions[b];
+    state.cur_pos = state.cur_positions[0];
+}
+
+ScoreResult Evo2Engine::score_from_logits_device(const std::vector<int32_t>& tokens,
+                                                 const float* d_logits,
+                                                 bool keep_per_token) {
+    CUDA_CHECK(cudaSetDevice(device_id_));
+    int L = static_cast<int>(tokens.size());
+    int V = cfg_.vocab_size;
+    ArenaScope sc(scratch_);
+    int32_t* d_tok = scratch_.alloc<int32_t>(L);
+    float* d_lp = scratch_.alloc<float>(L - 1);
+    int32_t* d_corr = scratch_.alloc<int32_t>(L - 1);
+    CUDA_CHECK(cudaMemcpyAsync(d_tok, tokens.data(), L * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+
+    score_next_token_f32_kernel<<<L - 1, 256, 0, stream_>>>(d_logits, d_tok, d_lp, d_corr, L, V);
+
+    std::vector<float> h_lp(L - 1);
+    std::vector<int32_t> h_corr(L - 1);
+    CUDA_CHECK(cudaMemcpyAsync(h_lp.data(), d_lp, (L - 1) * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_corr.data(), d_corr, (L - 1) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    double sum_lp = 0.0;
+    int64_t sum_corr = 0;
+    for (int i = 0; i < L - 1; ++i) {
+        sum_lp += static_cast<double>(h_lp[i]);
+        sum_corr += h_corr[i];
+    }
+    ScoreResult r;
+    r.num_tokens = L;
+    r.num_scored = L - 1;
+    r.sum_logprob = sum_lp;
+    r.mean_logprob = sum_lp / static_cast<double>(L - 1);
+    r.mean_nll = -r.mean_logprob;
+    r.accuracy = static_cast<double>(sum_corr) / static_cast<double>(L - 1);
+    if (keep_per_token) r.token_logprobs = std::move(h_lp);
+    return r;
 }
 
 void Evo2Engine::prefill_to_state(const std::vector<int32_t>& prompt_tokens,

@@ -20,6 +20,7 @@ Repository = "https://github.com/vbio-project/vdna"
 
 [project.scripts]
 vdna-serve = "vdna.serve:main"
+vdna-batch = "vdna.batch:main"
 
 [tool.setuptools.packages.find]
 include = ["vdna*"]

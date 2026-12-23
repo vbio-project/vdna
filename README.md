@@ -2,54 +2,64 @@
 
 Standalone native C++17/CUDA inference and serving engine for genomic foundation models, part of [`vbio-project`](https://github.com/vbio-project) ([`vbio-project/vdna`](https://github.com/vbio-project/vdna)).
 
-## Highlights
+## Supported Model Families
 
-- **Zero Python runtime dependency:** Single standalone native C++/CUDA binary (`vdna`) compiled as a multi-architecture fatbin (`sm_80, sm_89, sm_90, sm_120`).
-- **Evo 2 (StripedHyena2) Native Engine:** Supports `evo2_1b_base`, `evo2_7b`, `evo2_7b_262k`, `evo2_20b`, and `evo2_40b`:
-  - **Prefill (`score`, `embed`):** FP64-accumulated `Evo2RMSNorm` (handles `1e19+` residual streams without overflow), layer-0 exact GeGLU / layers `1+` bilinear `Evo2MLP`, fused `HyenaShortFIR` (`K=3` + de-interleave + `x1*v`), fused `HyenaInnerFIR` (`K=7` SE and shared-memory tiled `K=128` MR), channel-chunked register-accumulated `HyenaLI` (`S=16` modal filter + `cuFFT` causal convolution), linear-interpolated NeoX RoPE + BF16/FP32 online-softmax causal FlashAttention (`dh=128`), and GPU FP32 log-softmax scorer.
-  - **Stateful Decode (`generate`, `check-decode`):** Persistent KV + Hyena state cache with zero-shift `K=128` MR ring buffer (`127×` fewer state writes), single-launch fused Hyena-SE/MR/LI decode kernel, 8-warp split-K GQA-safe FlashDecoding, zero-scratch `M=1` FP8-weight GEMV, and full-step CUDA Graph capture (`cudaGraphLaunch`).
-  - **Selective FP8 E4M3 & Cross-Arch Surgery:** Native `cuBLASLt` static per-tensor E4M3 GEMMs on `sm_89+` (L40S / H200 / Blackwell) and automatic embedded layer-0 token-table surgery / dequantized E4M3 Tensor Core fallback on `sm_80` (A100).
-- **Two-Mode Precision:** Default `--fast` (BF16/FP8 Tensor Cores) and opt-in `--exact` (strict IEEE FP32 `CUBLAS_PEDANTIC_MATH`).
-- **Resident Serving (`vdna serve`, `vdna-serve`):** CUDA VMM virtualized non-relocating arena (`2 MiB` physical pages, live `trim_physical()`), JSON-over-stdio worker daemon, and zero-dependency Python HTTP/1.1 server & SDK (`vdna.serve`, `vdna.client`).
+All models run from a single zero-dependency CUDA fatbin (`vdna`, targeting `sm_80, sm_89, sm_90, sm_120`) with self-describing CUDW v2 weight slabs, CUDA VMM virtualized arenas, and two-mode precision (`--fast` BF16/FP8 Tensor Cores, `--exact` strict IEEE FP32):
 
-See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full design specification.
+- **Evo 2 (`StripedHyena2`: `1B`, `7B`, `20B`, `40B`):**
+  - BF16 Tensor Core FlashAttention-2 (`dh=128`, causal/GQA), FP64-accumulated `Evo2RMSNorm` (`1e19+` safe), Hyena-SE/MR/LI, selective FP8 E4M3 `in_proj` (`cuBLASLt` W8A8 on `sm_89+`, embedded layer-0 token-table & 20B layer-23 hybrid surgery), batched `B >= 1` CUDA-Graph decode (`generate`, `generate_batch`), LRU prefix caching, and **native multi-GPU pipeline parallelism (`--devices 0,1,...`)**.
+- **DNABERT-2 (`117M`):**
+  - Zero-dependency embedded C++ BPE tokenizer (`4,096` vocab), BF16 Tensor Core ALiBi FlashAttention-2, GeGLU MLP, pooled sequence embeddings (`mean` / `cls`) and MLM logits.
+- **Enformer (`196,608 bp`):**
+  - Single-GEMM Tensor Core `K=15` stem, offline FP64-folded BatchNorm + fused `QuickGELU`, zero-`im2col` 5-slice Tensor Core `Conv1D (K=5)` tower (`FP32` tap accumulation), 2× `AttentionPool`, batched TC `RelPos` Transformer (`d_qk=64, d_v=192`), and `human (5313)` / `mouse (1643)` Softplus track heads.
+- **Borzoi (`524,288 bp` U-Net):**
+  - Single-GEMM TC `conv_dna`, 5-block `res_tower` + `unet1` (`K=5`, `BN eps=1e-3`, `GELU tanh`), 8-layer `RelPos` Transformer (`L=4,096`, central-mask basis), 2-stage U-Net decoder (`32 bp` resolution, `horizontal_conv` + 2× upsample + separable DW/PW), and `human (7611)` Softplus track head.
+
+## Multi-GPU Support (All Models)
+
+- **Native GPU discovery:** `vdna devices [--json]`
+- **Multi-GPU resident HTTP/1.1 server:** `vdna-serve --weights <model.cudw> --gpus auto` spawns 1 pinned native worker per GPU with least-loaded scheduling, Evo 2 prefix-aware routing, coordinated `/v1/stats` & `/v1/trim`, and parallel batch endpoints (`/v1/score_batch`, `/v1/embed_batch`, `/v1/predict_batch`, `/v1/generate_batch`).
+- **Multi-GPU CLI batch runner:** `vdna-batch {score|embed|predict|generate} --weights <model.cudw> --fasta seqs.fa --gpus auto --out out.jsonl`
+- **Native multi-GPU pipeline parallelism (Evo 2):** `vdna {score|generate|check-decode} --weights evo2_20b.cudw --devices 0,1` shards layers across GPUs via `WeightSlab::load_filtered` + P2P `cudaMemcpyPeerAsync` with per-stage CUDA Graph decode.
 
 ## Build
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-
-# Run native CUDA kernel unit tests
-./build/vdna-test-kernels
 ```
 
 ## Quick Start
 
 ```bash
-# 1. Pack an Evo 2 checkpoint into a self-describing CUDW v2 file
+# Discover visible CUDA GPUs
+./build/vdna devices
+
+# Pack any supported model into self-describing CUDW v2
 python3 scripts/pack_evo2.py --model evo2_1b_base --out weights/evo2_1b_base.cudw
+python3 scripts/pack_dnabert2.py --out weights/dnabert2_117m.cudw
+python3 scripts/pack_enformer.py --out weights/enformer.cudw
+python3 scripts/pack_borzoi.py --out weights/borzoi_rep0.cudw
 
-# 2. Inspect packed checkpoint metadata
-./build/vdna info --weights weights/evo2_1b_base.cudw
+# Inspect metadata
+./build/vdna info --weights weights/enformer.cudw
 
-# 3. Score DNA sequences (official Evo 2 correctness gate)
+# Evo 2 scoring, generation, and multi-GPU pipeline parallelism
 ./build/vdna score --weights weights/evo2_1b_base.cudw \
   --prompts-csv fixtures/evo2_prompts.csv --expected-loss 0.501953125
-
-# 4. Extract layer embeddings (vortex-compatible layer names)
-./build/vdna embed --weights weights/evo2_1b_base.cudw \
-  --seq ACGTACGT --layer blocks.24 --layer norm --out-dir ./emb_out
-
-# 5. Autoregressive DNA generation (with CUDA Graph decode)
+./build/vdna score --weights weights/evo2_20b.cudw \
+  --prompts-csv fixtures/evo2_prompts.csv --devices 0,1
 ./build/vdna generate --weights weights/evo2_1b_base.cudw \
-  --prompt ACGTACGTACGT --n-tokens 256 --temperature 0.8 --top-k 4 --seed 42
+  --prompt ACGTACGTACGT --n-tokens 256 --batch-size 4 --seed 42
 
-# 6. Verify prefill-vs-decode numerical equivalence
-./build/vdna check-decode --weights weights/evo2_1b_base.cudw \
-  --prompts-csv fixtures/evo2_prompts.csv --prefill-len 160 --decode-steps 32
+# Enformer / Borzoi track prediction & DNABERT-2 embeddings
+./build/vdna predict --weights weights/enformer.cudw --fasta region_196k.fa --head human --out-dir ./out
+./build/vdna predict --weights weights/borzoi_rep0.cudw --fasta region_524k.fa --head human --out-dir ./out
+./build/vdna embed --weights weights/dnabert2_117m.cudw --seq ACGTACGT --out-dir ./out
 
-# 7. Resident JSON-over-stdio daemon or HTTP/1.1 server
-./build/vdna serve --weights weights/evo2_1b_base.cudw
-vdna-serve --weights weights/evo2_1b_base.cudw --host 127.0.0.1 --port 8080
+# Multi-GPU resident HTTP/1.1 server & CLI batch runner (all 4 models)
+vdna-serve --weights weights/enformer.cudw --gpus auto --host 127.0.0.1 --port 8080
+vdna-batch predict --weights weights/borzoi_rep0.cudw --fasta regions.fa --gpus auto --out preds.jsonl
 ```
+
+See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full design specification.

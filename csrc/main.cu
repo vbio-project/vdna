@@ -1,4 +1,5 @@
 #include "models/evo2/evo2_engine.cuh"
+#include "models/evo2/evo2_pipeline.cuh"
 #include "models/dnabert2/dnabert2_engine.cuh"
 #include "models/enformer/enformer_engine.cuh"
 #include "models/borzoi/borzoi_engine.cuh"
@@ -20,9 +21,10 @@ void print_usage() {
     std::fprintf(stderr,
                  "vdna - Native C++/CUDA Genomic Foundation Model Engine\n\n"
                  "Usage:\n"
+                 "  vdna devices      [--json]\n"
                  "  vdna info         --weights <model.cudw>\n"
                  "  vdna score        --weights <model.cudw> [--seq <DNA> | --prompts-csv <csv> | --fasta <fa>]\n"
-                 "                    [--fast | --exact] [--fp8-mode auto|native|surgery|dequant|emul]\n"
+                 "                    [--fast | --exact] [--fp8-mode auto|native|surgery|dequant|emul] [--devices 0,1|auto]\n"
                  "                    [--prepend-bos] [--reverse-complement] [--expected-loss <f>] [--eps <f>]\n"
                  "  vdna embed        --weights <model.cudw> [--seq <DNA> | --fasta <fa>] --layer <name> [--layer <name>...]\n"
                  "                    [--out-dir <dir>] [--logits] [--head human|mouse|both|none] [--target-length <N>]\n"
@@ -118,6 +120,24 @@ void write_f32_bin(const std::string& path, const std::vector<float>& data) {
     if (!f) throw std::runtime_error("Cannot write output file: " + path);
     f.write(reinterpret_cast<const char*>(data.data()),
             static_cast<std::streamsize>(data.size() * sizeof(float)));
+}
+
+std::vector<int> parse_device_list(const std::string& spec) {
+    std::vector<int> out;
+    if (spec.empty()) return out;
+    if (spec == "auto" || spec == "all") {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) == cudaSuccess) {
+            for (int i = 0; i < count; ++i) out.push_back(i);
+        }
+        return out;
+    }
+    std::stringstream ss(spec);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) out.push_back(std::stoi(tok));
+    }
+    return out;
 }
 
 int run_serve_loop(vdna::evo2::Evo2Engine& engine) {
@@ -654,10 +674,12 @@ int main(int argc, char** argv) {
     std::string fasta_path;
     std::string out_dir;
     std::string head = "human";
+    std::string devices_spec;
     std::vector<std::string> layers;
     bool prepend_bos = false;
     bool avg_rc = false;
     bool want_logits = false;
+    bool want_json = false;
     bool has_expected = false;
     double expected_loss = 0.0;
     double eps = 1e-3;
@@ -683,8 +705,10 @@ int main(int argc, char** argv) {
         else if (a == "--layer") layers.push_back(need("--layer"));
         else if (a == "--out-dir") out_dir = need("--out-dir");
         else if (a == "--head") head = need("--head");
+        else if (a == "--devices") devices_spec = need("--devices");
         else if (a == "--target-length") target_length = std::stoi(need("--target-length"));
         else if (a == "--logits") want_logits = true;
+        else if (a == "--json") want_json = true;
         else if (a == "--prepend-bos") prepend_bos = true;
         else if (a == "--reverse-complement") avg_rc = true;
         else if (a == "--fast") precision = vdna::evo2::PrecisionMode::Fast;
@@ -715,6 +739,45 @@ int main(int argc, char** argv) {
     }
 
     try {
+        if (cmd == "devices") {
+            int count = 0;
+            cudaError_t err = cudaGetDeviceCount(&count);
+            if (err != cudaSuccess) count = 0;
+            if (want_json) {
+                std::printf("{\"count\":%d,\"devices\":[", count);
+                for (int i = 0; i < count; ++i) {
+                    cudaDeviceProp prop{};
+                    CUDA_CHECK(cudaGetDeviceProperties(&prop, i));
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaSetDevice(i) == cudaSuccess) {
+                        cudaMemGetInfo(&free_b, &total_b);
+                    }
+                    if (i > 0) std::printf(",");
+                    std::printf("{\"id\":%d,\"name\":%s,\"sm\":%d,\"total_mb\":%.1f,\"free_mb\":%.1f}",
+                                i, vdna::serve::json_escape(prop.name).c_str(),
+                                prop.major * 10 + prop.minor,
+                                prop.totalGlobalMem / (1024.0 * 1024.0),
+                                free_b / (1024.0 * 1024.0));
+                }
+                std::printf("]}\n");
+            } else {
+                std::printf("Visible CUDA GPUs: %d\n", count);
+                for (int i = 0; i < count; ++i) {
+                    cudaDeviceProp prop{};
+                    CUDA_CHECK(cudaGetDeviceProperties(&prop, i));
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaSetDevice(i) == cudaSuccess) {
+                        cudaMemGetInfo(&free_b, &total_b);
+                    }
+                    std::printf("  [%d] %s (sm_%d) | %.1f MiB free / %.1f MiB total\n",
+                                i, prop.name, prop.major * 10 + prop.minor,
+                                free_b / (1024.0 * 1024.0),
+                                prop.totalGlobalMem / (1024.0 * 1024.0));
+                }
+            }
+            return 0;
+        }
+
         if (cmd == "info") {
             if (weights_path.empty()) throw std::runtime_error("--weights is required");
             vdna::WeightSlab slab;
@@ -803,6 +866,47 @@ int main(int argc, char** argv) {
             }
             if (items.empty()) {
                 throw std::runtime_error("No sequences found in input");
+            }
+
+            auto devs = parse_device_list(devices_spec);
+            if (devs.size() > 1) {
+                vdna::evo2::Evo2PipelineEngine engine;
+                engine.load(weights_path, devs, precision, fp8_mode);
+                std::printf("vdna score [pipeline=%zu GPUs] | %s (sm_%d) | mode=%s fp8=%s | weights=%.1f MiB | VMM=%s\n",
+                            devs.size(), vdna::get_device_name().c_str(), engine.device_sm(),
+                            precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
+                            fp8_mode_name(engine.resolved_fp8_mode()),
+                            engine.total_weights_bytes() / (1024.0 * 1024.0),
+                            engine.all_vmm_active() ? "on" : "fallback");
+
+                double sum_nll = 0.0, sum_acc = 0.0, total_ms = 0.0;
+                int64_t total_tok = 0;
+                for (const auto& kv : items) {
+                    auto r = engine.score_sequence(kv.second, prepend_bos, avg_rc);
+                    sum_nll += r.mean_nll;
+                    sum_acc += r.accuracy;
+                    total_ms += r.elapsed_ms;
+                    total_tok += r.num_tokens;
+                    double tps = (r.elapsed_ms > 0.0) ? (r.num_tokens / (r.elapsed_ms * 1e-3)) : 0.0;
+                    std::printf("  %s (L=%d): Loss = %.6f, Accuracy = %.2f%%, Time = %.2f ms (%.1f tok/s)\n",
+                                kv.first.c_str(), r.num_tokens, r.mean_nll, r.accuracy * 100.0,
+                                r.elapsed_ms, tps);
+                }
+                double mean_loss = sum_nll / static_cast<double>(items.size());
+                double mean_acc = 100.0 * sum_acc / static_cast<double>(items.size());
+                double tot_tps = (total_ms > 0.0) ? (total_tok / (total_ms * 1e-3)) : 0.0;
+                std::printf("\nMean Loss     : %.7f\n", mean_loss);
+                std::printf("Mean Accuracy : %.3f%%\n", mean_acc);
+                std::printf("Total Time    : %.2f ms (%.1f tok/s) | Total Peak Arena: %.1f MiB\n",
+                            total_ms, tot_tps, engine.total_peak_arena_bytes() / (1024.0 * 1024.0));
+                if (has_expected) {
+                    double delta = std::abs(mean_loss - expected_loss);
+                    bool ok = delta < eps;
+                    std::printf("\nGate %s: loss=%.7f expected=%.7f delta=%.2e (eps=%.0e)\n",
+                                ok ? "PASSED" : "FAILED", mean_loss, expected_loss, delta, eps);
+                    return ok ? 0 : 1;
+                }
+                return 0;
             }
 
             vdna::evo2::Evo2Engine engine;
@@ -1021,6 +1125,25 @@ int main(int argc, char** argv) {
             if (prompt.empty()) throw std::runtime_error("generate requires --prompt <DNA>");
             if (batch_size <= 0) throw std::runtime_error("--batch-size must be >= 1");
 
+            auto devs = parse_device_list(devices_spec);
+            if (devs.size() > 1) {
+                vdna::evo2::Evo2PipelineEngine engine;
+                engine.load(weights_path, devs, precision, fp8_mode);
+                auto g = engine.generate(prompt, sample_cfg);
+                std::printf("vdna generate [pipeline=%zu GPUs] | %s (sm_%d) | mode=%s fp8=%s | graph=%s\n",
+                            devs.size(), vdna::get_device_name().c_str(), engine.device_sm(),
+                            precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
+                            fp8_mode_name(engine.resolved_fp8_mode()),
+                            g.graph_used ? "on" : "off");
+                std::printf("  prompt_len    : %zu\n", prompt.size());
+                std::printf("  generated_len : %zu\n", g.generated_tokens.size());
+                std::printf("  mean_logprob  : %.6f\n", g.mean_logprob);
+                std::printf("  prefill_ms    : %.2f ms\n", g.prefill_ms);
+                std::printf("  decode_ms     : %.2f ms (%.1f tok/s)\n", g.decode_ms, g.decode_tok_per_sec);
+                std::printf("  generated_seq : %s\n", g.generated_seq.c_str());
+                return 0;
+            }
+
             vdna::evo2::Evo2Engine engine;
             engine.load(weights_path, precision, fp8_mode);
             if (batch_size == 1) {
@@ -1071,6 +1194,22 @@ int main(int argc, char** argv) {
                 test_seq.resize(total_need);
             }
             auto toks = vdna::evo2::Evo2Engine::tokenize(test_seq, false);
+            auto devs = parse_device_list(devices_spec);
+            if (devs.size() > 1) {
+                vdna::evo2::Evo2PipelineEngine engine;
+                engine.load(weights_path, devs, precision, fp8_mode);
+                auto rep = engine.verify_prefill_vs_decode(toks, prefill_len, sample_cfg.use_cuda_graph);
+                std::printf("vdna check-decode [pipeline=%zu GPUs] | %s (sm_%d) | mode=%s fp8=%s | graph=%s\n",
+                            devs.size(), vdna::get_device_name().c_str(), engine.device_sm(),
+                            precision == vdna::evo2::PrecisionMode::Fast ? "fast" : "exact",
+                            fp8_mode_name(engine.resolved_fp8_mode()),
+                            sample_cfg.use_cuda_graph ? "on" : "off");
+                std::printf("  prefill_len=%d decode_steps=%d | min_cos=%.6f mean_cos=%.6f max_abs=%.3e argmax=%d/%d -> %s\n",
+                            rep.prefill_len, rep.decode_steps, rep.min_cos, rep.mean_cos,
+                            rep.max_abs_diff, rep.argmax_matches, rep.decode_steps,
+                            rep.passed ? "PASSED" : "FAILED");
+                return rep.passed ? 0 : 1;
+            }
             vdna::evo2::Evo2Engine engine;
             engine.load(weights_path, precision, fp8_mode);
             auto rep = engine.verify_prefill_vs_decode(toks, prefill_len, sample_cfg.use_cuda_graph);

@@ -109,6 +109,10 @@ class VDnaLocalWorker:
     def embed(self, seq: str, *, pooling: str = "mean") -> dict[str, Any]:
         return self.request("embed", seq=seq, pooling=pooling)
 
+    def embed_batch(self, seqs: list[str], *, pooling: str = "mean") -> dict[str, Any]:
+        results = [self.embed(s, pooling=pooling) for s in seqs]
+        return {"ok": True, "batch_size": len(results), "num_gpus": 1, "results": results}
+
     def predict(
         self,
         seq: str,
@@ -121,6 +125,32 @@ class VDnaLocalWorker:
         if tracks is not None:
             payload["tracks"] = tracks
         return self.request("predict", **payload)
+
+    def predict_batch(
+        self,
+        seqs: list[str],
+        *,
+        head: str = "human",
+        target_length: int = -1,
+        tracks: list[int] | None = None,
+    ) -> dict[str, Any]:
+        results = [
+            self.predict(s, head=head, target_length=target_length, tracks=tracks) for s in seqs
+        ]
+        return {"ok": True, "batch_size": len(results), "num_gpus": 1, "results": results}
+
+    def score_batch(
+        self,
+        seqs: list[str],
+        *,
+        prepend_bos: bool = False,
+        reverse_complement: bool = False,
+    ) -> dict[str, Any]:
+        results = [
+            self.score(s, prepend_bos=prepend_bos, reverse_complement=reverse_complement)
+            for s in seqs
+        ]
+        return {"ok": True, "batch_size": len(results), "num_gpus": 1, "results": results}
 
     def score(
         self,
@@ -253,6 +283,9 @@ class VDnaClient:
     def embed(self, seq: str, *, pooling: str = "mean") -> dict[str, Any]:
         return self._call("POST", "/v1/embed", {"seq": seq, "pooling": pooling})
 
+    def embed_batch(self, seqs: list[str], *, pooling: str = "mean") -> dict[str, Any]:
+        return self._call("POST", "/v1/embed_batch", {"seqs": seqs, "pooling": pooling})
+
     def predict(
         self,
         seq: str,
@@ -266,11 +299,37 @@ class VDnaClient:
             body["tracks"] = tracks
         return self._call("POST", "/v1/predict", body)
 
+    def predict_batch(
+        self,
+        seqs: list[str],
+        *,
+        head: str = "human",
+        target_length: int = -1,
+        tracks: list[int] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"seqs": seqs, "head": head, "target_length": target_length}
+        if tracks is not None:
+            body["tracks"] = tracks
+        return self._call("POST", "/v1/predict_batch", body)
+
     def score(self, seq: str, *, prepend_bos: bool = False, reverse_complement: bool = False) -> dict[str, Any]:
         return self._call(
             "POST",
             "/v1/score",
             {"seq": seq, "prepend_bos": prepend_bos, "reverse_complement": reverse_complement},
+        )
+
+    def score_batch(
+        self,
+        seqs: list[str],
+        *,
+        prepend_bos: bool = False,
+        reverse_complement: bool = False,
+    ) -> dict[str, Any]:
+        return self._call(
+            "POST",
+            "/v1/score_batch",
+            {"seqs": seqs, "prepend_bos": prepend_bos, "reverse_complement": reverse_complement},
         )
 
     def generate(

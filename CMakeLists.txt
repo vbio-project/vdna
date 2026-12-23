@@ -41,6 +41,7 @@ target_compile_options(vdna_common INTERFACE
 
 add_library(vdna_evo2 STATIC
   csrc/models/evo2/evo2_engine.cu
+  csrc/models/evo2/evo2_pipeline.cu
 )
 target_include_directories(vdna_evo2 PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/models/evo2"
