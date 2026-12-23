@@ -1,10 +1,13 @@
 # `vdna`
 
-Standalone native C++17/CUDA inference and serving engine for genomic foundation models, part of [`vbio-project`](https://github.com/vbio-project) ([`vbio-project/vdna`](https://github.com/vbio-project/vdna)).
+Standalone native C++17/CUDA & Apple Silicon Metal inference and serving engine for genomic foundation models, part of [`vbio-project`](https://github.com/vbio-project) ([`vbio-project/vdna`](https://github.com/vbio-project/vdna)).
 
-## Supported Model Families
+## Supported Backends & Model Families
 
-All models run from a single zero-dependency CUDA fatbin (`vdna`, targeting `sm_80, sm_89, sm_90, sm_120`) with self-describing CUDW v2 weight slabs, CUDA VMM virtualized arenas, and two-mode precision (`--fast` BF16/FP8 Tensor Cores, `--exact` strict IEEE FP32):
+All 4 model families run from a single zero-dependency native binary (`vdna`) sharing identical self-describing CUDW v2 weight slabs and two-mode precision (`--fast` BF16/FP8 Tensor Cores on CUDA or FP16 MPS -> FP32 accum on Apple Silicon Metal; `--exact` strict IEEE FP32):
+
+- **NVIDIA CUDA (`sm_80, sm_89, sm_90, sm_120`):** A100, L40S, H100/H200, Blackwell — CUDA VMM virtualized arenas, Tensor Core FlashAttention-2, native `cuBLASLt` FP8, CUDA-Graph decode, and multi-GPU pool / pipeline parallelism.
+- **Apple Silicon Metal (`arm64` macOS — M1/M2/M3/M4):** Runtime-compiled MSL shaders + `MPSMatrixMultiplication` + `Accelerate/vDSP` zero-copy unified-memory FFT (Hyena-LI), max-scaled overflow-free FP32 `Evo2RMSNorm` (`1e38`-safe), row-scaled overflow-safe MPS GEMM, and `MTLMathModeSafe` (`--exact`). Supports `devices`, `info`, `score`, `embed`, `predict`, `generate`, `check-decode`, and `serve` across all 4 models (`Evo 2 1B/7B`, `DNABERT-2`, `Enformer`, `Borzoi`).
 
 - **Evo 2 (`StripedHyena2`: `1B`, `7B`, `20B`, `40B`):**
   - BF16 Tensor Core FlashAttention-2 (`dh=128`, causal/GQA), FP64-accumulated `Evo2RMSNorm` (`1e19+` safe), Hyena-SE/MR/LI, selective FP8 E4M3 `in_proj` (`cuBLASLt` W8A8 on `sm_89+`, embedded layer-0 token-table & 20B layer-23 hybrid surgery), batched `B >= 1` CUDA-Graph decode (`generate`, `generate_batch`), LRU prefix caching, and **native multi-GPU pipeline parallelism (`--devices 0,1,...`)**.
@@ -23,6 +26,8 @@ All models run from a single zero-dependency CUDA fatbin (`vdna`, targeting `sm_
 - **Native multi-GPU pipeline parallelism (Evo 2):** `vdna {score|generate|check-decode} --weights evo2_20b.cudw --devices 0,1` shards layers across GPUs via `WeightSlab::load_filtered` + P2P `cudaMemcpyPeerAsync` with per-stage CUDA Graph decode.
 
 ## Build
+
+CMake automatically selects **CUDA** on Linux and **Metal + MPS + Accelerate** on macOS (`arm64`):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
